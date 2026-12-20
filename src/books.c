@@ -1783,6 +1783,9 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
     int last_minute = -1;
     int stick_dir_prev = 0;
     u64 stick_next_us = 0;
+    u32 rep_btn = 0;
+    u64 rep_next_us = 0;
+    int rep_steps = 0;
 
     char toast[64] = "L/R Page  ·  △ Menu  ·  SELECT Bookmark";
     u64 start_t = sceKernelGetSystemTimeWide();
@@ -1818,11 +1821,14 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
                      : (sys_home_release(), 0u);
         u32 raw = (pad.Buttons & ~PSP_CTRL_HOME) | home_btn;
         u32 b = testrun_buttons(raw);
+        u32 held = remap_dpad(b & ~PSP_CTRL_HOLD);
         u32 pressed = remap_dpad((b & ~old) & ~PSP_CTRL_HOLD);
         old = b;
 
         if (dark) {
             stick_dir_prev = 0;
+            rep_btn = 0;
+            rep_steps = 0;
             if (pressed) {
                 if (dark == 1)
                     sys_display(1);
@@ -1884,6 +1890,28 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
         if (toast[0] && now >= toast_until) {
             toast[0] = 0;
             dirty = 2;
+        }
+
+        if (menu_open) {
+            u32 nav = held & (PSP_CTRL_UP | PSP_CTRL_DOWN);
+            if (nav == PSP_CTRL_UP || nav == PSP_CTRL_DOWN) {
+                if (nav != rep_btn) {
+                    rep_btn = nav;
+                    rep_steps = 0;
+                    rep_next_us = now + 280000ULL;
+                } else if (now >= rep_next_us) {
+                    pressed |= nav;
+                    rep_steps++;
+                    u64 interval = rep_steps > 12 ? 40000ULL : (rep_steps > 4 ? 65000ULL : 95000ULL);
+                    rep_next_us = now + interval;
+                }
+            } else {
+                rep_btn = 0;
+                rep_steps = 0;
+            }
+        } else {
+            rep_btn = 0;
+            rep_steps = 0;
         }
 
         if (pressed) {
@@ -2041,7 +2069,7 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
             draw_reader_frame(book, menu_open, menu_tab, chap_sel, chap_scroll, bmk_sel, opt_sel, toast);
             dirty--;
         } else {
-            if (!osd_now)
+            if (!osd_now && !rep_btn)
                 books_set_cpu_fast(0);
             if (g_screen_off > 0 && (now - last_input) >= (u64)SCREEN_OFF_S[g_screen_off] * 1000000ULL) {
                 book->saved_off = s_cur_off;
