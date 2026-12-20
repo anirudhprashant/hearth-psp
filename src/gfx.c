@@ -28,6 +28,8 @@ static Texture *s_disc; /* skarp cirkel (rundade hörn) */
 static Texture *s_soft; /* mjuk radiell gradient (skugga/glöd) */
 static Texture *s_ring; /* tunn cirkelring (markeringsram) */
 static intraFont *s_font, *s_bold, *s_jpn;
+static intraFont *s_serif, *s_serif_bold;
+static int s_serif_tried, s_use_serif;
 static void *s_draw; /* bufferten som ritas just nu (relativ VRAM) */
 /* Senast bundna textur: många former i rad (rundade rutor, prickar) använder samma, och då
  * behöver GU inte ställas om och texturcachen tömmas igen. intraFont binder sina egna. */
@@ -435,10 +437,48 @@ void font_ensure_cjk(void)
     intraFontSetAltFont(s_font, s_jpn);
     if (s_bold != s_font)
         intraFontSetAltFont(s_bold, s_jpn);
+    if (s_serif)
+        intraFontSetAltFont(s_serif, s_jpn);
+    if (s_serif_bold && s_serif_bold != s_serif)
+        intraFontSetAltFont(s_serif_bold, s_jpn);
+}
+
+void font_set_serif(int on)
+{
+    if (on && !s_serif_tried) {
+        s_serif_tried = 1;
+        s_serif = load_font("ltn1.pgf", INTRAFONT_CACHE_LARGE | INTRAFONT_CACHE_ALL);
+        s_serif_bold = load_font("ltn5.pgf", INTRAFONT_CACHE_LARGE | INTRAFONT_CACHE_ALL);
+        if (s_serif && !s_serif_bold)
+            s_serif_bold = s_serif;
+        if (s_serif) {
+            intraFontSetEncoding(s_serif, INTRAFONT_STRING_UTF8);
+            if (s_jpn)
+                intraFontSetAltFont(s_serif, s_jpn);
+        }
+        if (s_serif_bold && s_serif_bold != s_serif) {
+            intraFontSetEncoding(s_serif_bold, INTRAFONT_STRING_UTF8);
+            if (s_jpn)
+                intraFontSetAltFont(s_serif_bold, s_jpn);
+        }
+    }
+    s_use_serif = (on && s_serif != NULL);
+}
+
+int font_has_serif(void)
+{
+    return s_serif != NULL;
 }
 
 void font_term(void)
 {
+    if (s_serif_bold && s_serif_bold != s_serif)
+        intraFontUnload(s_serif_bold);
+    if (s_serif)
+        intraFontUnload(s_serif);
+    s_serif = s_serif_bold = NULL;
+    s_serif_tried = 0;
+    s_use_serif = 0;
     if (s_bold && s_bold != s_font)
         intraFontUnload(s_bold);
     if (s_font)
@@ -451,6 +491,8 @@ void font_term(void)
 
 static intraFont *pick(int bold)
 {
+    if (s_use_serif && s_serif)
+        return bold ? s_serif_bold : s_serif;
     return bold ? s_bold : s_font;
 }
 

@@ -1,12 +1,14 @@
 /* Hearth – Native zero-lag TXT book reader
  *
  * Designed for PSP Street E1004:
- * - Single-read RAM load (< 50 ms for typical books)
+ * - Single-read RAM load (< 50 ms for book.txt)
  * - Visible-page-only word wrapping via intraFont (< 0.5 ms per page turn)
  * - Instant chapter jump (## headings)
- * - 4 themes (Night, Sepia, Boreal, Paper) and 3 font sizes
- * - Persistent reading position, theme, and font size in <g_data_dir>/books.pos
- * - Battery saving: drops CPU to 66/33 MHz and stops redundant GU draws when idle
+ * - 4 themes (Night, Sepia, Boreal, Paper), Serif/Sans fonts, justified layout & 4 text sizes
+ * - Kindle-class reader drawer (Chapters, dog-ear Bookmarks, live Display settings)
+ * - Smooth page-turn glide, quiet running header, time-left-in-chapter footer
+ * - Persistent reading position, bookmarks & prefs in <g_data_dir>/books.{pos,bmk}
+ * - True battery saving: drops CPU to 66/33 MHz & respects g_screen_off when idle
  */
 #include <pspkernel.h>
 #include <pspctrl.h>
@@ -31,6 +33,8 @@
 #define MAX_LINES     40
 #define LINE_BUF_SZ   192
 #define HIST_MAX      8192
+#define MAX_BMKS      24
+#define SIZE_COUNT    4
 
 typedef struct {
     char name[128];   /* filename e.g. "book.txt" */
@@ -48,8 +52,9 @@ typedef struct {
     char text[LINE_BUF_SZ];
     float y;
     float size;
-    int  bold;
-    int  is_heading;
+    u8   bold;
+    u8   is_heading;
+    u8   justify;
 } PageLine;
 
 typedef struct {
@@ -117,9 +122,13 @@ static const ReaderTheme s_themes[THEME_COUNT] = {
     },
 };
 
-static const float s_font_sizes[3] = { 0.54f, 0.62f, 0.72f };
-static const float s_line_heights[3] = { 15.5f, 18.0f, 21.0f };
-static const char *const s_size_names[3] = { "S", "M", "L" };
+static const float s_font_sizes[SIZE_COUNT] = { 0.48f, 0.55f, 0.62f, 0.72f };
+static const float s_base_lh[SIZE_COUNT]    = { 13.8f, 15.8f, 18.0f, 21.0f };
+static const char *const s_size_names[SIZE_COUNT] = { "XS", "S", "M", "L" };
+static const float s_spacing_mult[3] = { 1.00f, 1.18f, 1.36f };
+static const char *const s_spacing_names[3] = { "Tight", "Cozy", "Airy" };
+static const char *const s_margin_names[3]  = { "Compact", "Book", "Wide" };
+static const char *const s_chrome_names[3]  = { "Standard", "Minimal", "Focus" };
 
 static int s_cached_count = -1;
 
@@ -131,15 +140,31 @@ static int   s_nchapters = 0;
 
 static PageLine s_lines[MAX_LINES];
 static int   s_nlines = 0;
+static PageLine s_prev_lines[MAX_LINES];
+static int   s_prev_nlines = 0;
+static float s_turn_anim = 0.0f;
+static int   s_turn_dir = 1;
 static int   s_cur_off = 0;
 static int   s_page_end = 0;
 
 static int  *s_hist = NULL;
 static int   s_nhist = 0;
 
+/* Per-book dog-ear bookmarks */
+static int   s_bmks[MAX_BMKS];
+static int   s_nbmks = 0;
+
+/* Persisted reader preferences */
 static int   s_theme_idx = 0;
-static int   s_size_idx = 1; /* default M (0.62f) */
-static int   s_rot = 0;      /* 0 = Landscape 480x272, 1 = Portrait CW (D-pad top), 2 = Portrait CCW (face buttons top) */
+static int   s_size_idx = 2; /* default M (0.62f) */
+static int   s_rot = 0;      /* 0 = Landscape 480x272, 1 = Portrait CW, 2 = Portrait CCW */
+static int   s_serif = 1;    /* default ON: classic book Serif (ltn1/ltn5) */
+static int   s_spacing = 1;  /* 0=Tight, 1=Cozy, 2=Airy */
+static int   s_margin = 1;   /* 0=Compact, 1=Book, 2=Wide */
+static int   s_justify = 1;  /* default ON: crisp justified body paragraphs */
+static int   s_chrome = 0;   /* 0=Standard, 1=Minimal, 2=Focus */
+
+static int   s_cpu_fast = 1;
 
 static BookEntry s_books[MAX_BOOKS];
 static Texture *s_covers[MAX_BOOKS];
@@ -149,21 +174,45 @@ static char s_open_name[128]; /* book picked in Search: opened directly on next 
 
 static const char *const s_rot_names[3] = { "Landscape", "Portrait", "Portrait (Flip)" };
 
-/* Virtual viewport geometry for current orientation */
+static void books_set_cpu_fast(int fast)
+{
+    if (fast && !s_cpu_fast) {
+        scePowerSetClockFrequency(333, 333, 166);
+        s_cpu_fast = 1;
+    } else if (!fast && s_cpu_fast) {
+        scePowerSetClockFrequency(66, 66, 33);
+        s_cpu_fast = 0;
+    }
+}
+
+/* Virtual viewport geometry for current orientation & display preferences */
 static float v_w(void) { return s_rot == 0 ? (float)SCREEN_W : (float)SCREEN_H; }
 static float v_h(void) { return s_rot == 0 ? (float)SCREEN_H : (float)SCREEN_W; }
-static float pad_x(void) { return s_rot == 0 ? 22.0f : 16.0f; }
-static float pad_top(void) { return s_rot == 0 ? 18.0f : 20.0f; }
+static float pad_x(void)
+{
+    static const float L[3] = { 14.0f, 22.0f, 34.0f };
+    static const float P[3] = { 10.0f, 15.0f, 22.0f };
+    return s_rot == 0 ? L[s_margin] : P[s_margin];
+}
+static float pad_top(void)
+{
+    if (s_chrome == 0)
+        return s_rot == 0 ? 25.0f : 26.0f;
+    return 15.0f;
+}
 static float text_max_w(void) { return v_w() - pad_x() * 2.0f; }
-static float text_bottom(void) { return v_h() - 36.0f; }
-static float footer_y(void) { return v_h() - 26.0f; }
-static int   chap_vis(void) { return s_rot == 0 ? 8 : 16; }
+static float text_bottom(void) { return s_chrome == 2 ? v_h() - 14.0f : v_h() - 32.0f; }
+static float footer_y(void) { return v_h() - 24.0f; }
+static float picker_bottom(void) { return v_h() - 36.0f; }
+static float picker_footer_y(void) { return v_h() - 26.0f; }
+static float picker_pad_x(void) { return s_rot == 0 ? 22.0f : 16.0f; }
+static int   chap_vis(void) { return s_rot == 0 ? 7 : 15; }
 static int picker_cols(void) { return s_rot == 0 ? 5 : 3; }
 static float picker_row_h(void) { return s_rot == 0 ? 98.0f : 108.0f; }
 static float picker_y0(void)    { return s_rot == 0 ? 49.0f : 54.0f; }
 static int picker_rows(void)
 {
-    int r = (int)((text_bottom() - picker_y0() + 10.0f) / picker_row_h());
+    int r = (int)((picker_bottom() - picker_y0() + 10.0f) / picker_row_h());
     return r < 1 ? 1 : r;
 }
 
@@ -424,11 +473,24 @@ static void load_prefs_and_positions(BookEntry *books, int nbooks)
                 if (val >= 0 && val < THEME_COUNT)
                     s_theme_idx = val;
             } else if (strcmp(p, "__size") == 0) {
-                if (val >= 0 && val < 3)
+                if (val >= 0 && val < SIZE_COUNT)
                     s_size_idx = val;
             } else if (strcmp(p, "__rot") == 0) {
                 if (val >= 0 && val < 3)
                     s_rot = val;
+            } else if (strcmp(p, "__serif") == 0) {
+                s_serif = (val != 0);
+            } else if (strcmp(p, "__spacing") == 0) {
+                if (val >= 0 && val < 3)
+                    s_spacing = val;
+            } else if (strcmp(p, "__margin") == 0) {
+                if (val >= 0 && val < 3)
+                    s_margin = val;
+            } else if (strcmp(p, "__justify") == 0) {
+                s_justify = (val != 0);
+            } else if (strcmp(p, "__chrome") == 0) {
+                if (val >= 0 && val < 3)
+                    s_chrome = val;
             } else {
                 for (int i = 0; i < nbooks; i++) {
                     if (strcmp(p, books[i].name) == 0 && val >= 0 && val < books[i].size) {
@@ -454,7 +516,9 @@ static void save_prefs_and_positions(const BookEntry *books, int nbooks)
     if (fd < 0)
         return;
     char line[256];
-    int n = snprintf(line, sizeof(line), "__theme=%d\n__size=%d\n__rot=%d\n", s_theme_idx, s_size_idx, s_rot);
+    int n = snprintf(line, sizeof(line),
+                     "__theme=%d\n__size=%d\n__rot=%d\n__serif=%d\n__spacing=%d\n__margin=%d\n__justify=%d\n__chrome=%d\n",
+                     s_theme_idx, s_size_idx, s_rot, s_serif, s_spacing, s_margin, s_justify, s_chrome);
     sceIoWrite(fd, line, n);
     for (int i = 0; i < nbooks; i++) {
         if (books[i].saved_off > 0) {
@@ -464,6 +528,151 @@ static void save_prefs_and_positions(const BookEntry *books, int nbooks)
         }
     }
     sceIoClose(fd);
+}
+
+/* --- Per-book dog-ear bookmarks (<g_data_dir>/books.bmk) --- */
+
+static void bmk_file_path(char *out, int out_sz)
+{
+    snprintf(out, out_sz, "%s/books.bmk", g_data_dir);
+}
+
+static void load_bookmarks(const char *book_name)
+{
+    s_nbmks = 0;
+    char path[96];
+    bmk_file_path(path, sizeof(path));
+    SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+    if (fd < 0)
+        return;
+    static char buf[4096];
+    int got = sceIoRead(fd, buf, sizeof(buf) - 1);
+    sceIoClose(fd);
+    if (got <= 0)
+        return;
+    buf[got] = 0;
+    char *p = buf;
+    while (*p) {
+        char *eol = strchr(p, '\n');
+        if (eol) *eol = 0;
+        char *cr = strchr(p, '\r');
+        if (cr) *cr = 0;
+        char *eq = strrchr(p, '=');
+        if (eq) {
+            *eq = 0;
+            if (strcmp(p, book_name) == 0) {
+                char *q = eq + 1;
+                while (*q && s_nbmks < MAX_BMKS) {
+                    int off = atoi(q);
+                    if (off >= 0 && off < s_text_len)
+                        s_bmks[s_nbmks++] = off;
+                    char *comma = strchr(q, ',');
+                    if (!comma) break;
+                    q = comma + 1;
+                }
+                break;
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+}
+
+static void save_bookmarks(const char *book_name)
+{
+    char path[96];
+    bmk_file_path(path, sizeof(path));
+    static char old_buf[4096];
+    int old_len = 0;
+    SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+    if (fd >= 0) {
+        old_len = sceIoRead(fd, old_buf, sizeof(old_buf) - 1);
+        sceIoClose(fd);
+        if (old_len < 0) old_len = 0;
+    }
+    old_buf[old_len] = 0;
+
+    fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0666);
+    if (fd < 0)
+        return;
+    char *p = old_buf;
+    while (*p) {
+        char *eol = strchr(p, '\n');
+        if (eol) *eol = 0;
+        char *cr = strchr(p, '\r');
+        if (cr) *cr = 0;
+        char *eq = strrchr(p, '=');
+        if (eq) {
+            *eq = 0;
+            if (strcmp(p, book_name) != 0) {
+                char out[256];
+                int n = snprintf(out, sizeof(out), "%s=%s\n", p, eq + 1);
+                if (n > 0 && n < (int)sizeof(out))
+                    sceIoWrite(fd, out, n);
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    if (s_nbmks > 0) {
+        char out[384];
+        int n = snprintf(out, sizeof(out), "%s=", book_name);
+        for (int i = 0; i < s_nbmks && n < (int)sizeof(out) - 14; i++)
+            n += snprintf(out + n, sizeof(out) - n, "%s%d", i > 0 ? "," : "", s_bmks[i]);
+        if (n < (int)sizeof(out) - 1) {
+            out[n++] = '\n';
+            sceIoWrite(fd, out, n);
+        }
+    }
+    sceIoClose(fd);
+}
+
+static int page_bookmark_idx(void)
+{
+    for (int i = 0; i < s_nbmks; i++) {
+        if (s_bmks[i] >= s_cur_off && s_bmks[i] < s_page_end)
+            return i;
+    }
+    return -1;
+}
+
+static int toggle_bookmark(const char *book_name)
+{
+    int idx = page_bookmark_idx();
+    if (idx >= 0) {
+        for (int i = idx; i + 1 < s_nbmks; i++)
+            s_bmks[i] = s_bmks[i + 1];
+        s_nbmks--;
+        save_bookmarks(book_name);
+        return 0;
+    }
+    if (s_nbmks >= MAX_BMKS)
+        return -1;
+    int ins = 0;
+    while (ins < s_nbmks && s_bmks[ins] < s_cur_off)
+        ins++;
+    for (int i = s_nbmks; i > ins; i--)
+        s_bmks[i] = s_bmks[i - 1];
+    s_bmks[ins] = s_cur_off;
+    s_nbmks++;
+    save_bookmarks(book_name);
+    return 1;
+}
+
+static void bookmark_snippet(int off, char *out, int out_sz)
+{
+    int p = off;
+    while (p < s_text_len && (s_text[p] == ' ' || s_text[p] == '\n' || s_text[p] == '\r' || s_text[p] == '\t' || s_text[p] == '#'))
+        p++;
+    int n = 0;
+    while (p < s_text_len && n < out_sz - 1) {
+        char c = s_text[p++];
+        if (c == '\r') continue;
+        if (c == '\n') c = ' ';
+        if (c == ' ' && (n == 0 || out[n - 1] == ' ')) continue;
+        out[n++] = c;
+    }
+    out[n] = 0;
 }
 
 /* --- Book loading & chapter index --- */
@@ -700,11 +909,14 @@ static void layout_page(int start_off)
     if (start_off >= s_text_len) start_off = s_text_len - 1;
 
     float fsize = s_font_sizes[s_size_idx];
-    float lh = s_line_heights[s_size_idx];
+    float lh = s_base_lh[s_size_idx] * s_spacing_mult[s_spacing];
     float hsize = fsize + 0.14f;
-    float hlh = lh + 5.0f;
+    float hlh = lh + 4.5f;
     float max_w = text_max_w();
     float bot = text_bottom();
+
+    /* Measure with the exact active reading font so line-wraps match rendered glyphs */
+    font_set_serif(s_serif);
 
     int pos = start_off;
     skip_spaces_and_blank_lines(&pos);
@@ -759,6 +971,7 @@ static void layout_page(int start_off)
                 pl->size = hsize;
                 pl->bold = 1;
                 pl->is_heading = first_hline ? 1 : 2;
+                pl->justify = 0;
                 s_nlines++;
                 first_hline = 0;
                 y += hlh;
@@ -787,6 +1000,7 @@ static void layout_page(int start_off)
             pl->size = fsize;
             pl->bold = 0;
             pl->is_heading = 0;
+            pl->justify = (np < trimmed_end) ? 1 : 0;
             s_nlines++;
             y += lh;
             ppos = np;
@@ -806,8 +1020,8 @@ static int find_prev_fallback(int cur_off)
 {
     if (cur_off <= 0)
         return 0;
-    /* Approximate chars per page based on font size */
-    static const int est_chars[3] = { 660, 500, 360 };
+    /* Approximate chars per page based on font size & spacing */
+    static const int est_chars[SIZE_COUNT] = { 780, 640, 500, 360 };
     int target = cur_off - est_chars[s_size_idx];
     if (target <= 0)
         return 0;
@@ -844,8 +1058,113 @@ static int local_hm(int *hh, int *mm)
     return 0;
 }
 
-static void draw_reader_frame(const BookEntry *book, int show_chapters, int chap_sel, int chap_scroll,
-                              int show_hud_hint, const char *toast)
+static void draw_justified_line(float x, float y, float size, int bold, u32 color, float max_w, const char *line)
+{
+    if (!s_justify) {
+        r_text(x, y, size, bold, color, ALIGN_LEFT, line);
+        return;
+    }
+    const char *ws[40];
+    int wl[40];
+    int nw = 0;
+    const char *p = line;
+    while (*p && nw < 40) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        const char *st = p;
+        while (*p && *p != ' ') p++;
+        ws[nw] = st;
+        wl[nw] = (int)(p - st);
+        nw++;
+    }
+    if (nw < 3) {
+        r_text(x, y, size, bold, color, ALIGN_LEFT, line);
+        return;
+    }
+    float full_w = text_width(size, bold, line);
+    float space_w = text_width(size, bold, " ");
+    if (space_w < 1.5f) space_w = 2.5f;
+    if (full_w < max_w * 0.72f || full_w >= max_w) {
+        r_text(x, y, size, bold, color, ALIGN_LEFT, line);
+        return;
+    }
+    float ww[40], words_sum = 0.0f;
+    char wbuf[96];
+    for (int i = 0; i < nw; i++) {
+        int l = wl[i] < (int)sizeof(wbuf) - 1 ? wl[i] : (int)sizeof(wbuf) - 1;
+        memcpy(wbuf, ws[i], l);
+        wbuf[l] = 0;
+        ww[i] = text_width(size, bold, wbuf);
+        words_sum += ww[i];
+    }
+    float gap = (max_w - words_sum) / (float)(nw - 1);
+    if (gap <= space_w * 0.85f || gap > space_w * 2.15f) {
+        r_text(x, y, size, bold, color, ALIGN_LEFT, line);
+        return;
+    }
+    float cx = x;
+    for (int i = 0; i < nw; i++) {
+        int l = wl[i] < (int)sizeof(wbuf) - 1 ? wl[i] : (int)sizeof(wbuf) - 1;
+        memcpy(wbuf, ws[i], l);
+        wbuf[l] = 0;
+        r_text(cx, y, size, bold, color, ALIGN_LEFT, wbuf);
+        cx += ww[i] + gap;
+    }
+}
+
+static void draw_page_lines(const PageLine *lines, int nlines, float ox, u8 alpha,
+                            const ReaderTheme *th, float px_m, float max_w)
+{
+    if (alpha == 0)
+        return;
+    font_set_serif(s_serif);
+    u32 ac = COLOR_ALPHA(reader_accent(), alpha);
+    for (int i = 0; i < nlines; i++) {
+        const PageLine *pl = &lines[i];
+        u32 col = COLOR_ALPHA(pl->is_heading ? th->heading : th->fg, alpha);
+        if (pl->justify && !pl->is_heading)
+            draw_justified_line(px_m + ox, pl->y, pl->size, pl->bold, col, max_w, pl->text);
+        else
+            r_text(px_m + ox, pl->y, pl->size, pl->bold, col, ALIGN_LEFT, pl->text);
+        if (pl->is_heading && (i + 1 >= nlines || !lines[i + 1].is_heading))
+            r_rect(px_m + ox, pl->y + 4.5f, 44.0f, 1.5f, ac);
+    }
+}
+
+static void draw_dogear(const ReaderTheme *th, float vw)
+{
+    const float s = 22.0f;
+    u32 under = is_light_theme() ? RGBA(206, 196, 178, 255)
+              : (s_theme_idx == 1) ? RGBA(18, 14, 10, 255)
+              : RGBA(6, 8, 10, 255);
+    u32 flap  = is_light_theme() ? RGBA(252, 249, 242, 255)
+              : (s_theme_idx == 1) ? RGBA(56, 46, 34, 255)
+              : RGBA(48, 52, 60, 255);
+    u32 shd   = RGBA(0, 0, 0, is_light_theme() ? 38 : 65);
+
+    /* Outer corner behind fold */
+    float tri_out[8] = { vw - s, 0, vw, 0, vw, s, vw, s };
+    u32 c_out[4] = { under, under, under, under };
+    r_quad(tri_out, c_out);
+
+    /* Subtle cast shadow beneath the folded flap */
+    float tri_shd[8] = { vw - s - 2.0f, 0, vw - s - 2.0f, s + 2.0f, vw, s + 2.0f, vw, s + 2.0f };
+    u32 c_shd[4] = { shd, shd, shd, shd };
+    r_quad(tri_shd, c_shd);
+
+    /* Folded paper triangle flap */
+    float tri_flp[8] = { vw - s, 0, vw - s, s, vw, s, vw, s };
+    u32 c_flp[4] = { flap, flap, flap, flap };
+    r_quad(tri_flp, c_flp);
+
+    /* Delicate bookmark ribbon notch along fold edge */
+    r_rect(vw - s, 0, 2.0f, s, reader_accent());
+    r_rect(vw - s, s - 1.5f, s, 1.5f, COLOR_ALPHA(th->rule, 200));
+}
+
+static void draw_reader_frame(const BookEntry *book, int menu_open, int menu_tab,
+                              int chap_sel, int chap_scroll, int bmk_sel, int opt_sel,
+                              const char *toast)
 {
     const ReaderTheme *th = &s_themes[s_theme_idx];
     float vw = v_w(), vh = v_h();
@@ -853,118 +1172,226 @@ static void draw_reader_frame(const BookEntry *book, int show_chapters, int chap
 
     gfx_begin(th->bg);
 
-    /* Subtle heading divider & text lines */
-    for (int i = 0; i < s_nlines; i++) {
-        const PageLine *pl = &s_lines[i];
-        u32 col = pl->is_heading ? th->heading : th->fg;
-        r_text(px_m, pl->y, pl->size, pl->bold, col, ALIGN_LEFT, pl->text);
-        if (pl->is_heading && (i + 1 >= s_nlines || !s_lines[i + 1].is_heading)) {
-            r_rect(px_m, pl->y + 4.5f, 44.0f, 1.5f, reader_accent());
+    /* Subtle physical spine & page-edge depth on warm paper/sepia themes */
+    if (is_light_theme() || s_theme_idx == 1) {
+        u8 a_sp = is_light_theme() ? 16 : 22;
+        r_grad_h(0, 0, 14.0f, vh, RGBA(32, 24, 14, a_sp), RGBA(32, 24, 14, 0));
+        r_grad_h(vw - 5.0f, 0, 5.0f, vh, RGBA(32, 24, 14, 0), RGBA(32, 24, 14, 9));
+    }
+
+    /* Smooth ~120ms page-turn slide & crossfade */
+    if (s_turn_anim > 0.001f && s_prev_nlines > 0) {
+        float ease = s_turn_anim * s_turn_anim;
+        float out_ox = -(float)s_turn_dir * 16.0f * (1.0f - ease);
+        float in_ox  =  (float)s_turn_dir * 16.0f * ease;
+        u8 a_out = (u8)(255.0f * ease);
+        u8 a_in  = (u8)(255.0f * (1.0f - ease));
+        draw_page_lines(s_prev_lines, s_prev_nlines, out_ox, a_out, th, px_m, max_w);
+        draw_page_lines(s_lines, s_nlines, in_ox, a_in, th, px_m, max_w);
+    } else {
+        draw_page_lines(s_lines, s_nlines, 0.0f, 255, th, px_m, max_w);
+    }
+
+    /* Crisp dog-ear fold when this page is bookmarked */
+    if (page_bookmark_idx() >= 0)
+        draw_dogear(th, vw);
+
+    /* Switch back to crisp Sans for UI chrome */
+    font_set_serif(0);
+
+    int cidx = current_chapter_idx(s_cur_off);
+    const char *chap_lbl = (cidx >= 0) ? s_chapters[cidx].title : book->title;
+    int starts_with_heading = (s_nlines > 0 && s_lines[0].is_heading);
+
+    /* Standard chrome: quiet running header (hidden on chapter-opening pages) */
+    if (s_chrome == 0 && !starts_with_heading) {
+        u32 hcol = COLOR_ALPHA(th->dim, 175);
+        if (s_rot == 0) {
+            char hfit[64], cfit[64];
+            float hr_x = page_bookmark_idx() >= 0 ? vw - px_m - 12.0f : vw - px_m;
+            text_ellipsis(hfit, sizeof(hfit), book->title, 0.40f, max_w * 0.44f);
+            text_ellipsis(cfit, sizeof(cfit), chap_lbl, 0.40f, max_w * 0.46f);
+            r_text(px_m, 14.0f, 0.40f, 0, hcol, ALIGN_LEFT, hfit);
+            r_text(hr_x, 14.0f, 0.40f, 0, hcol, ALIGN_RIGHT, cfit);
+        } else {
+            char cfit[64];
+            text_ellipsis(cfit, sizeof(cfit), chap_lbl, 0.40f, max_w - 28.0f);
+            r_text(vw / 2.0f, 14.0f, 0.40f, 0, hcol, ALIGN_CENTER, cfit);
         }
     }
 
-    /* Thin progress bar across bottom edge */
-    float pct = (s_text_len > 0) ? (float)s_page_end / (float)s_text_len : 0.0f;
-    if (pct > 1.0f) pct = 1.0f;
-    if (pct < 0.0f) pct = 0.0f;
-    r_rect(0, vh - 2, vw, 2, th->rule);
-    r_rect(0, vh - 2, vw * pct, 2, reader_accent());
+    /* Standard & Minimal chrome: progress bar + Kindle "time left in chapter" footer */
+    if (s_chrome != 2) {
+        float pct = (s_text_len > 0) ? (float)s_page_end / (float)s_text_len : 0.0f;
+        if (pct > 1.0f) pct = 1.0f;
+        if (pct < 0.0f) pct = 0.0f;
+        r_rect(0, vh - 2, vw, 2, th->rule);
+        r_rect(0, vh - 2, vw * pct, 2, reader_accent());
 
-    /* Subtle footer separator */
-    r_rect(px_m, bot + 6.0f, max_w, 1.0f, th->rule);
+        r_rect(px_m, bot + 5.0f, max_w, 1.0f, th->rule);
 
-    /* Footer left: current chapter title (or book title) */
-    int cidx = current_chapter_idx(s_cur_off);
-    const char *chap_lbl = (cidx >= 0) ? s_chapters[cidx].title : book->title;
-    char right_lbl[48];
-    int hh = 0, mm = 0;
-    int bat = scePowerGetBatteryLifePercent();
-    int ipct = (int)(pct * 100.0f + 0.5f);
-    if (ipct > 100) ipct = 100;
-    if (local_hm(&hh, &mm)) {
-        if (s_rot == 0 && bat >= 0 && bat <= 100)
-            snprintf(right_lbl, sizeof(right_lbl), "%d%%  ·  %d%% bat  ·  %02d:%02d", ipct, bat, hh, mm);
+        int has_next_ch = (cidx >= 0 && cidx + 1 < s_nchapters);
+        int ch_end = has_next_ch ? s_chapters[cidx + 1].offset : s_text_len;
+        int rem_chars = ch_end - s_page_end;
+        if (rem_chars < 0) rem_chars = 0;
+        int mins_left = (rem_chars + 1349) / 1350; /* ~225 wpm */
+        char time_lbl[32];
+        if (rem_chars <= 0)
+            snprintf(time_lbl, sizeof(time_lbl), has_next_ch ? "End of ch" : "Done");
+        else if (mins_left <= 1)
+            snprintf(time_lbl, sizeof(time_lbl), "< 1m left");
+        else if (mins_left >= 60)
+            snprintf(time_lbl, sizeof(time_lbl), "%dh %dm left", mins_left / 60, mins_left % 60);
         else
-            snprintf(right_lbl, sizeof(right_lbl), "%d%%  ·  %02d:%02d", ipct, hh, mm);
-    } else {
-        if (s_rot == 0 && bat >= 0 && bat <= 100)
-            snprintf(right_lbl, sizeof(right_lbl), "%d%%  ·  %d%% bat", ipct, bat);
-        else if (bat >= 0 && bat <= 100)
-            snprintf(right_lbl, sizeof(right_lbl), "%d%%  ·  %d%%", ipct, bat);
-        else
+            snprintf(time_lbl, sizeof(time_lbl), has_next_ch ? "%dm left in ch" : "%dm left", mins_left);
+
+        int hh = 0, mm = 0;
+        int bat = scePowerGetBatteryLifePercent();
+        int ipct = (int)(pct * 100.0f + 0.5f);
+        if (ipct > 100) ipct = 100;
+        char right_lbl[56];
+        if (local_hm(&hh, &mm)) {
+            if (s_rot == 0 && bat >= 0 && bat <= 100)
+                snprintf(right_lbl, sizeof(right_lbl), "%d%%  ·  %d%% bat  ·  %02d:%02d", ipct, bat, hh, mm);
+            else
+                snprintf(right_lbl, sizeof(right_lbl), "%d%%  ·  %02d:%02d", ipct, hh, mm);
+        } else {
             snprintf(right_lbl, sizeof(right_lbl), "%d%%", ipct);
+        }
+        float rw = text_width(0.45f, 0, right_lbl);
+        char left_fit[48];
+        text_ellipsis(left_fit, sizeof(left_fit), time_lbl, 0.45f, max_w - rw - 12.0f);
+        r_text(px_m, fy + 11.0f, 0.45f, 0, th->dim, ALIGN_LEFT, left_fit);
+        r_text(vw - px_m, fy + 11.0f, 0.45f, 0, th->dim, ALIGN_RIGHT, right_lbl);
     }
 
-    float rw = text_width(0.48f, 0, right_lbl);
-    char left_fit[96];
-    text_ellipsis(left_fit, sizeof(left_fit), chap_lbl, 0.48f, max_w - rw - 14.0f);
-    r_text(px_m, fy + 12.0f, 0.48f, 0, th->dim, ALIGN_LEFT, left_fit);
-    r_text(vw - px_m, fy + 12.0f, 0.48f, 0, th->dim, ALIGN_RIGHT, right_lbl);
-
-    /* Transient toast / initial brief hint (bottom-center above footer) */
-    if (toast && toast[0]) {
-        float tw = text_width(0.50f, 0, toast) + 22.0f;
+    /* Transient toast anchored at top-center (never obscures reading lines) */
+    if (!menu_open && toast && toast[0]) {
+        float tw = text_width(0.46f, 0, toast) + 22.0f;
+        if (tw > vw - 20.0f) tw = vw - 20.0f;
         float tx = (vw - tw) / 2.0f;
-        float ty = bot - 24.0f;
-        r_round_rect(tx, ty, tw, 22.0f, 11.0f, th->panel);
-        r_ring(tx, ty, tw, 22.0f, 11.0f, th->rule);
-        r_text(vw / 2.0f, ty + 15.0f, 0.50f, 0, th->heading, ALIGN_CENTER, toast);
-    } else if (show_hud_hint) {
-        const char *hint = s_rot == 0
-            ? "L/R Page  ·  [] Theme  ·  ^ Chap  ·  START Rotate  ·  O Exit"
-            : "L/R Page  ·  [] Theme  ·  START Rotate";
-        float hw = text_width(0.46f, 0, hint) + 20.0f;
-        if (hw > vw - 16.0f) hw = vw - 16.0f;
-        float hx = (vw - hw) / 2.0f;
-        float hy = bot - 22.0f;
-        r_round_rect(hx, hy, hw, 20.0f, 10.0f, th->panel);
-        r_ring(hx, hy, hw, 20.0f, 10.0f, th->rule);
-        r_text(vw / 2.0f, hy + 14.0f, 0.46f, 0, th->dim, ALIGN_CENTER, hint);
+        float ty = 6.0f;
+        r_round_rect(tx, ty, tw, 19.0f, 9.5f, th->panel);
+        r_ring(tx, ty, tw, 19.0f, 9.5f, th->rule);
+        r_text(vw / 2.0f, ty + 13.0f, 0.46f, 0, th->heading, ALIGN_CENTER, toast);
     }
 
-    /* Chapter Jump overlay (Triangle) */
-    if (show_chapters) {
+    /* Tabbed Reader Drawer (Triangle): Chapters | Bookmarks | Display */
+    if (menu_open) {
         r_rect(0, 0, vw, vh, is_light_theme() ? RGBA(28, 24, 18, 92) : RGBA(0, 0, 0, 145));
-        float px = s_rot == 0 ? 38.0f : 16.0f;
-        float py = s_rot == 0 ? 26.0f : 34.0f;
+        float px = s_rot == 0 ? 34.0f : 14.0f;
+        float py = s_rot == 0 ? 20.0f : 32.0f;
         float pw = vw - px * 2.0f;
         float ph = vh - py * 2.0f;
         r_round_rect(px, py, pw, ph, 10.0f, th->panel);
         r_ring(px, py, pw, ph, 10.0f, th->rule);
 
-        r_text(px + 16.0f, py + 24.0f, 0.66f, 1, th->heading, ALIGN_LEFT, "Chapters");
-        char cnt[24];
-        snprintf(cnt, sizeof(cnt), "%d", s_nchapters);
-        r_text(px + pw - 16.0f, py + 24.0f, 0.52f, 0, th->dim, ALIGN_RIGHT, cnt);
-        r_rect(px + 14.0f, py + 32.0f, pw - 28.0f, 1.0f, th->rule);
-
-        if (s_nchapters <= 0) {
-            r_text(vw / 2.0f, py + ph / 2.0f + 4.0f, 0.58f, 0, th->dim, ALIGN_CENTER,
-                   "No chapter headings found");
-        } else {
-            const int vis = chap_vis();
-            const float rh = s_rot == 0 ? 20.0f : 22.0f;
-            const float y0 = py + 38.0f;
-            for (int i = 0; i < vis && chap_scroll + i < s_nchapters; i++) {
-                int idx = chap_scroll + i;
-                float ry = y0 + i * rh;
-                if (idx == chap_sel)
-                    r_round_rect(px + 10.0f, ry, pw - 20.0f, rh - 1.0f, 5.0f, th->sel_bg);
-                int cpct = (s_text_len > 0) ? (int)((float)s_chapters[idx].offset / (float)s_text_len * 100.0f) : 0;
-                char cp[12];
-                snprintf(cp, sizeof(cp), "%d%%", cpct);
-                float cpw = text_width(0.46f, 0, cp);
-                char fit[96];
-                text_ellipsis(fit, sizeof(fit), s_chapters[idx].title, 0.52f, pw - 48.0f - cpw);
-                r_text(px + 18.0f, ry + rh * 0.68f, 0.52f, idx == chap_sel, idx == chap_sel ? th->heading : th->fg,
-                       ALIGN_LEFT, fit);
-                r_text(px + pw - 18.0f, ry + rh * 0.68f, 0.46f, 0, idx == chap_sel ? reader_accent() : th->dim,
-                       ALIGN_RIGHT, cp);
-            }
+        static const char *const tab_names[3] = { "Chapters", "Bookmarks", "Display" };
+        float tw = (pw - 24.0f) / 3.0f;
+        for (int t = 0; t < 3; t++) {
+            float tcx = px + 12.0f + tw * t + tw * 0.5f;
+            int active = (t == menu_tab);
+            r_text(tcx, py + 23.0f, 0.54f, active, active ? th->heading : th->dim, ALIGN_CENTER, tab_names[t]);
+            if (active)
+                r_rect(tcx - tw * 0.30f, py + 28.5f, tw * 0.60f, 2.0f, reader_accent());
         }
-        r_text(vw / 2.0f, py + ph - 10.0f, 0.46f, 0, th->dim, ALIGN_CENTER,
-               s_rot == 0 ? "Up/Down Select  ·  L/R Page  ·  X Jump  ·  O Close"
-                          : "Up/Dn  ·  X Jump  ·  O Close");
+        r_rect(px + 12.0f, py + 31.0f, pw - 24.0f, 1.0f, th->rule);
+
+        if (menu_tab == 0) {
+            if (s_nchapters <= 0) {
+                r_text(vw / 2.0f, py + ph / 2.0f + 4.0f, 0.54f, 0, th->dim, ALIGN_CENTER,
+                       "No chapter headings found");
+            } else {
+                const int vis = chap_vis();
+                const float rh = s_rot == 0 ? 21.0f : 22.0f;
+                const float y0 = py + 38.0f;
+                for (int i = 0; i < vis && chap_scroll + i < s_nchapters; i++) {
+                    int idx = chap_scroll + i;
+                    float ry = y0 + i * rh;
+                    if (idx == chap_sel)
+                        r_round_rect(px + 10.0f, ry, pw - 20.0f, rh - 1.5f, 5.0f, th->sel_bg);
+                    int cpct = (s_text_len > 0) ? (int)((float)s_chapters[idx].offset / (float)s_text_len * 100.0f) : 0;
+                    char cp[12];
+                    snprintf(cp, sizeof(cp), "%d%%", cpct);
+                    float cpw = text_width(0.45f, 0, cp);
+                    char fit[96];
+                    text_ellipsis(fit, sizeof(fit), s_chapters[idx].title, 0.50f, pw - 48.0f - cpw);
+                    r_text(px + 18.0f, ry + rh * 0.68f, 0.50f, idx == chap_sel, idx == chap_sel ? th->heading : th->fg,
+                           ALIGN_LEFT, fit);
+                    r_text(px + pw - 18.0f, ry + rh * 0.68f, 0.45f, 0,
+                           idx == chap_sel ? reader_accent() : th->dim, ALIGN_RIGHT, cp);
+                }
+            }
+            r_text(vw / 2.0f, py + ph - 10.0f, 0.43f, 0, th->dim, ALIGN_CENTER,
+                   s_rot == 0 ? "L/R Tab  ·  Up/Dn Select  ·  X Jump  ·  O Close" : "L/R Tab  ·  X Jump  ·  O Close");
+        } else if (menu_tab == 1) {
+            if (s_nbmks <= 0) {
+                r_text(vw / 2.0f, py + ph * 0.46f, 0.54f, 0, th->heading, ALIGN_CENTER, "No bookmarks yet");
+                r_text(vw / 2.0f, py + ph * 0.46f + 18.0f, 0.46f, 0, th->dim, ALIGN_CENTER,
+                       "Press SELECT while reading to dog-ear a page");
+            } else {
+                const int vis = chap_vis();
+                const float rh = s_rot == 0 ? 22.0f : 23.0f;
+                const float y0 = py + 38.0f;
+                int bscroll = bmk_sel >= vis ? bmk_sel - vis + 1 : 0;
+                for (int i = 0; i < vis && bscroll + i < s_nbmks; i++) {
+                    int idx = bscroll + i;
+                    int off = s_bmks[idx];
+                    float ry = y0 + i * rh;
+                    if (idx == bmk_sel)
+                        r_round_rect(px + 10.0f, ry, pw - 20.0f, rh - 1.5f, 5.0f, th->sel_bg);
+                    int bpct = (s_text_len > 0) ? (int)((float)off / (float)s_text_len * 100.0f) : 0;
+                    char cp[12], snip[64], fit[96];
+                    snprintf(cp, sizeof(cp), "%d%%", bpct);
+                    bookmark_snippet(off, snip, sizeof(snip));
+                    float cpw = text_width(0.45f, 0, cp);
+                    text_ellipsis(fit, sizeof(fit), snip, 0.48f, pw - 48.0f - cpw);
+                    r_text(px + 18.0f, ry + rh * 0.68f, 0.48f, idx == bmk_sel, idx == bmk_sel ? th->heading : th->fg,
+                           ALIGN_LEFT, fit);
+                    r_text(px + pw - 18.0f, ry + rh * 0.68f, 0.45f, 0,
+                           idx == bmk_sel ? reader_accent() : th->dim, ALIGN_RIGHT, cp);
+                }
+            }
+            r_text(vw / 2.0f, py + ph - 10.0f, 0.43f, 0, th->dim, ALIGN_CENTER,
+                   s_rot == 0 ? "L/R Tab  ·  X Jump  ·  [] Delete  ·  O Close" : "L/R Tab  ·  X Jump  ·  [] Del");
+        } else {
+            static const char *const labels[8] = {
+                "Font", "Theme", "Text Size", "Line Spacing",
+                "Margins", "Alignment", "Layout Chrome", "Brightness"
+            };
+            int cur_br = sys_brightness();
+            char vals[8][24];
+            snprintf(vals[0], sizeof(vals[0]), "%s", s_serif ? "Serif" : "Sans");
+            snprintf(vals[1], sizeof(vals[1]), "%s", s_themes[s_theme_idx].name);
+            snprintf(vals[2], sizeof(vals[2]), "%s", s_size_names[s_size_idx]);
+            snprintf(vals[3], sizeof(vals[3]), "%s", s_spacing_names[s_spacing]);
+            snprintf(vals[4], sizeof(vals[4]), "%s", s_margin_names[s_margin]);
+            snprintf(vals[5], sizeof(vals[5]), "%s", s_justify ? "Justified" : "Left");
+            snprintf(vals[6], sizeof(vals[6]), "%s", s_chrome_names[s_chrome]);
+            if (cur_br >= 1 && cur_br <= 4)
+                snprintf(vals[7], sizeof(vals[7]), "Level %d / 4", cur_br);
+            else
+                snprintf(vals[7], sizeof(vals[7]), "System");
+
+            const float rh = s_rot == 0 ? 20.5f : 23.0f;
+            const float y0 = py + 36.0f;
+            for (int i = 0; i < 8; i++) {
+                float ry = y0 + i * rh;
+                if (i == opt_sel)
+                    r_round_rect(px + 10.0f, ry, pw - 20.0f, rh - 1.5f, 5.0f, th->sel_bg);
+                r_text(px + 18.0f, ry + rh * 0.68f, 0.50f, i == opt_sel,
+                       i == opt_sel ? th->heading : th->fg, ALIGN_LEFT, labels[i]);
+                char vtxt[32];
+                if (i == opt_sel)
+                    snprintf(vtxt, sizeof(vtxt), "<  %s  >", vals[i]);
+                else
+                    snprintf(vtxt, sizeof(vtxt), "%s", vals[i]);
+                r_text(px + pw - 18.0f, ry + rh * 0.68f, 0.48f, i == opt_sel,
+                       i == opt_sel ? reader_accent() : th->dim, ALIGN_RIGHT, vtxt);
+            }
+            r_text(vw / 2.0f, py + ph - 10.0f, 0.43f, 0, th->dim, ALIGN_CENTER,
+                   s_rot == 0 ? "L/R Tab  ·  Up/Dn Select  ·  X / <> Change  ·  O Close" : "L/R Tab  ·  X Change  ·  O Close");
+        }
     }
 
     gfx_end();
@@ -1214,7 +1641,8 @@ static void draw_cover(const BookEntry *b, int idx, float x, float y, float w, f
 static void draw_picker(const BookEntry *books, int nbooks, int sel, int scroll)
 {
     const ReaderTheme *th = &s_themes[s_theme_idx];
-    float vw = v_w(), px_m = pad_x(), max_w = text_max_w(), bot = text_bottom(), fy = footer_y();
+    float vw = v_w(), px_m = picker_pad_x(), max_w = vw - px_m * 2.0f, bot = picker_bottom(), fy = picker_footer_y();
+    font_set_serif(0);
     gfx_begin(th->bg);
 
     r_text(px_m, 34.0f, 0.86f, 1, th->heading, ALIGN_LEFT, "Books");
@@ -1279,38 +1707,129 @@ static void draw_picker(const BookEntry *books, int nbooks, int sel, int scroll)
     gfx_end();
 }
 
+static void turn_to_offset(int next_off, int dir)
+{
+    memcpy(s_prev_lines, s_lines, sizeof(s_lines[0]) * s_nlines);
+    s_prev_nlines = s_nlines;
+    s_turn_dir = dir;
+    s_turn_anim = 1.0f;
+    layout_page(next_off);
+}
+
+static void apply_display_option(int opt, int dir)
+{
+    switch (opt) {
+    case 0:
+        s_serif = !s_serif;
+        layout_page(s_cur_off);
+        break;
+    case 1:
+        s_theme_idx = (s_theme_idx + (dir < 0 ? THEME_COUNT - 1 : 1)) % THEME_COUNT;
+        break;
+    case 2:
+        s_size_idx = (s_size_idx + (dir < 0 ? -1 : 1) + SIZE_COUNT) % SIZE_COUNT;
+        layout_page(s_cur_off);
+        break;
+    case 3:
+        s_spacing = (s_spacing + (dir < 0 ? 2 : 1)) % 3;
+        layout_page(s_cur_off);
+        break;
+    case 4:
+        s_margin = (s_margin + (dir < 0 ? 2 : 1)) % 3;
+        layout_page(s_cur_off);
+        break;
+    case 5:
+        s_justify = !s_justify;
+        break;
+    case 6:
+        s_chrome = (s_chrome + (dir < 0 ? 2 : 1)) % 3;
+        layout_page(s_cur_off);
+        break;
+    case 7: {
+        int b = sys_brightness();
+        if (b >= 1 && b <= 4) {
+            int nb = b + (dir < 0 ? -1 : 1);
+            if (nb < 1) nb = 1;
+            if (nb > 4) nb = 4;
+            sys_set_brightness(nb);
+        }
+        break;
+    }
+    }
+}
+
 static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, volatile int *running)
 {
+    books_set_cpu_fast(1);
     if (!load_book(book))
         return;
 
+    load_bookmarks(book->name);
+    s_turn_anim = 0.0f;
+    s_prev_nlines = 0;
     layout_page(s_cur_off);
 
-    int show_chapters = 0;
+    static const short SCREEN_OFF_S[] = { 0, 60, 180, 300, 600 };
+    int menu_open = 0;
+    int menu_tab = 0; /* 0 = Chapters, 1 = Bookmarks, 2 = Display */
     int chap_sel = 0;
     int chap_scroll = 0;
-    int dirty = 2; /* draw both GU buffers on any state change */
+    int bmk_sel = 0;
+    int opt_sel = 0;
+    int dirty = 2;
+    int dark = 0;
     int last_minute = -1;
-    int prev_hint = 1;
 
-    char toast[48] = "";
-    u64 toast_until = 0;
+    char toast[64] = "L/R Page  ·  △ Menu  ·  SELECT Bookmark";
     u64 start_t = sceKernelGetSystemTimeWide();
     u64 last_input = start_t;
-    u64 hint_until = start_t + 2600000ULL;
+    u64 last_t = start_t;
+    u64 toast_until = start_t + 2600000ULL;
 
     u32 old = ~0u;
 
     while (*running) {
         if (sys_power_sleeping() || sys_power_resumed()) {
+            if (dark == 1)
+                sys_display(1);
+            dark = 0;
             book->saved_off = s_cur_off;
             save_prefs_and_positions(all_books, nbooks);
             sys_wait_resume(running);
+            books_set_cpu_fast(1);
             old = ~0u;
             dirty = 2;
+            last_t = last_input = sceKernelGetSystemTimeWide();
             continue;
         }
         u64 now = sceKernelGetSystemTimeWide();
+        float dt = (now - last_t) / 1000000.0f;
+        last_t = now;
+        if (dt > 0.05f) dt = 0.05f;
+
+        SceCtrlData pad;
+        sceCtrlPeekBufferPositive(&pad, 1);
+        u32 home_btn = (dark == 1 && sys_has_ark()) ? sys_home_buttons()
+                     : g_control_center ? sys_home_buttons()
+                     : (sys_home_release(), 0u);
+        u32 raw = (pad.Buttons & ~PSP_CTRL_HOME) | home_btn;
+        u32 b = testrun_buttons(raw);
+        u32 pressed = remap_dpad((b & ~old) & ~PSP_CTRL_HOLD);
+        old = b;
+
+        if (dark) {
+            if (pressed) {
+                if (dark == 1)
+                    sys_display(1);
+                dark = 0;
+                last_input = now;
+                dirty = 2;
+                books_set_cpu_fast(1);
+                continue;
+            }
+            sceKernelDelayThread(40000);
+            continue;
+        }
 
         /* Update minute clock once per minute while idle */
         int hh = 0, mm = 0;
@@ -1323,82 +1842,105 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
             toast[0] = 0;
             dirty = 2;
         }
-        int show_hint = (!show_chapters && !toast[0] && now < hint_until);
-        if (show_hint != prev_hint) {
-            prev_hint = show_hint;
-            dirty = 2;
-        }
-
-        SceCtrlData pad;
-        sceCtrlPeekBufferPositive(&pad, 1);
-        u32 home_btn = g_control_center ? sys_home_buttons() : (sys_home_release(), 0u);
-        u32 raw = (pad.Buttons & ~PSP_CTRL_HOME) | home_btn;
-        u32 b = testrun_buttons(raw);
-        u32 pressed = remap_dpad((b & ~old) & ~PSP_CTRL_HOLD);
-        old = b;
 
         if (pressed) {
+            books_set_cpu_fast(1);
             last_input = now;
             dirty = 2;
 
-            if (show_chapters) {
-                const int vis = chap_vis();
-                if (pressed & (PSP_CTRL_CIRCLE | PSP_CTRL_TRIANGLE | PSP_CTRL_SELECT | PSP_CTRL_HOME)) {
-                    show_chapters = 0;
+            if (menu_open) {
+                if (pressed & (PSP_CTRL_CIRCLE | PSP_CTRL_TRIANGLE | PSP_CTRL_HOME)) {
+                    menu_open = 0;
                     sound_play(SND_BACK);
-                } else if (pressed & PSP_CTRL_UP) {
-                    if (chap_sel > 0) {
-                        chap_sel--;
-                        sound_play(SND_MOVE);
-                    }
-                } else if (pressed & PSP_CTRL_DOWN) {
-                    if (chap_sel + 1 < s_nchapters) {
-                        chap_sel++;
-                        sound_play(SND_MOVE);
-                    }
                 } else if (pressed & PSP_CTRL_LTRIGGER) {
-                    chap_sel = chap_sel > vis ? chap_sel - vis : 0;
+                    menu_tab = (menu_tab + 2) % 3;
                     sound_play(SND_MOVE);
                 } else if (pressed & PSP_CTRL_RTRIGGER) {
-                    chap_sel += vis;
-                    if (chap_sel >= s_nchapters) chap_sel = s_nchapters - 1;
+                    menu_tab = (menu_tab + 1) % 3;
                     sound_play(SND_MOVE);
-                } else if ((pressed & PSP_CTRL_CROSS) && s_nchapters > 0) {
-                    if (s_hist && s_nhist < HIST_MAX)
-                        s_hist[s_nhist++] = s_cur_off;
-                    layout_page(s_chapters[chap_sel].offset);
-                    book->saved_off = s_cur_off;
-                    show_chapters = 0;
-                    sound_play(SND_SELECT);
+                } else if (menu_tab == 0) {
+                    const int vis = chap_vis();
+                    if (pressed & PSP_CTRL_UP) {
+                        if (chap_sel > 0) { chap_sel--; sound_play(SND_MOVE); }
+                    } else if (pressed & PSP_CTRL_DOWN) {
+                        if (chap_sel + 1 < s_nchapters) { chap_sel++; sound_play(SND_MOVE); }
+                    } else if ((pressed & PSP_CTRL_CROSS) && s_nchapters > 0) {
+                        if (s_hist && s_nhist < HIST_MAX)
+                            s_hist[s_nhist++] = s_cur_off;
+                        turn_to_offset(s_chapters[chap_sel].offset, 1);
+                        book->saved_off = s_cur_off;
+                        menu_open = 0;
+                        sound_play(SND_SELECT);
+                    }
+                    if (chap_sel < chap_scroll)
+                        chap_scroll = chap_sel;
+                    if (chap_sel >= chap_scroll + vis)
+                        chap_scroll = chap_sel - vis + 1;
+                } else if (menu_tab == 1) {
+                    if (pressed & PSP_CTRL_UP) {
+                        if (bmk_sel > 0) { bmk_sel--; sound_play(SND_MOVE); }
+                    } else if (pressed & PSP_CTRL_DOWN) {
+                        if (bmk_sel + 1 < s_nbmks) { bmk_sel++; sound_play(SND_MOVE); }
+                    } else if ((pressed & PSP_CTRL_CROSS) && s_nbmks > 0) {
+                        if (s_hist && s_nhist < HIST_MAX)
+                            s_hist[s_nhist++] = s_cur_off;
+                        turn_to_offset(s_bmks[bmk_sel], 1);
+                        book->saved_off = s_cur_off;
+                        menu_open = 0;
+                        sound_play(SND_SELECT);
+                    } else if ((pressed & PSP_CTRL_SQUARE) && s_nbmks > 0) {
+                        for (int i = bmk_sel; i + 1 < s_nbmks; i++)
+                            s_bmks[i] = s_bmks[i + 1];
+                        s_nbmks--;
+                        if (bmk_sel >= s_nbmks && bmk_sel > 0) bmk_sel--;
+                        save_bookmarks(book->name);
+                        sound_play(SND_BACK);
+                    }
+                } else {
+                    if (pressed & PSP_CTRL_UP) {
+                        opt_sel = (opt_sel + 7) % 8;
+                        sound_play(SND_MOVE);
+                    } else if (pressed & PSP_CTRL_DOWN) {
+                        opt_sel = (opt_sel + 1) % 8;
+                        sound_play(SND_MOVE);
+                    } else if (pressed & PSP_CTRL_LEFT) {
+                        apply_display_option(opt_sel, -1);
+                        sound_play(SND_TOGGLE);
+                    } else if (pressed & (PSP_CTRL_RIGHT | PSP_CTRL_CROSS)) {
+                        apply_display_option(opt_sel, 1);
+                        sound_play(SND_TOGGLE);
+                    }
                 }
-                if (chap_sel < chap_scroll)
-                    chap_scroll = chap_sel;
-                if (chap_sel >= chap_scroll + vis)
-                    chap_scroll = chap_sel - vis + 1;
             } else {
-                if (pressed & (PSP_CTRL_CIRCLE | PSP_CTRL_SELECT | PSP_CTRL_HOME)) {
+                if (pressed & (PSP_CTRL_CIRCLE | PSP_CTRL_HOME)) {
                     sound_play(SND_BACK);
                     break;
+                } else if (pressed & PSP_CTRL_SELECT) {
+                    int r = toggle_bookmark(book->name);
+                    snprintf(toast, sizeof(toast), "%s",
+                             r > 0 ? "Page bookmarked" : r == 0 ? "Bookmark removed" : "Bookmark limit (24)");
+                    toast_until = now + 1500000ULL;
+                    sound_play(SND_TOGGLE);
                 } else if (pressed & (PSP_CTRL_RTRIGGER | PSP_CTRL_RIGHT | PSP_CTRL_CROSS)) {
                     if (s_page_end < s_text_len) {
                         if (s_hist && s_nhist < HIST_MAX)
                             s_hist[s_nhist++] = s_cur_off;
-                        layout_page(s_page_end);
+                        turn_to_offset(s_page_end, 1);
                         book->saved_off = s_cur_off;
                         sound_play(SND_MOVE);
                     }
                 } else if (pressed & (PSP_CTRL_LTRIGGER | PSP_CTRL_LEFT)) {
                     if (s_nhist > 0 && s_hist) {
-                        layout_page(s_hist[--s_nhist]);
+                        turn_to_offset(s_hist[--s_nhist], -1);
                         book->saved_off = s_cur_off;
                         sound_play(SND_MOVE);
                     } else if (s_cur_off > 0) {
-                        layout_page(find_prev_fallback(s_cur_off));
+                        turn_to_offset(find_prev_fallback(s_cur_off), -1);
                         book->saved_off = s_cur_off;
                         sound_play(SND_MOVE);
                     }
                 } else if (pressed & PSP_CTRL_UP) {
-                    if (s_size_idx < 2) {
+                    if (s_size_idx < SIZE_COUNT - 1) {
                         s_size_idx++;
                         layout_page(s_cur_off);
                         snprintf(toast, sizeof(toast), "Text: %s", s_size_names[s_size_idx]);
@@ -1421,6 +1963,7 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
                 } else if (pressed & PSP_CTRL_START) {
                     s_rot = (s_rot + 1) % 3;
                     s_nhist = 0;
+                    s_turn_anim = 0.0f;
                     layout_page(s_cur_off);
                     snprintf(toast, sizeof(toast), "%s", s_rot_names[s_rot]);
                     toast_until = now + 1400000ULL;
@@ -1433,18 +1976,41 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
                     if (s_nchapters > vis && chap_scroll > s_nchapters - vis)
                         chap_scroll = s_nchapters - vis;
                     if (chap_scroll < 0) chap_scroll = 0;
-                    show_chapters = 1;
+                    if (bmk_sel >= s_nbmks) bmk_sel = s_nbmks > 0 ? s_nbmks - 1 : 0;
+                    menu_open = 1;
+                    menu_tab = 0;
                     sound_play(SND_OPEN);
                 }
             }
         }
 
+        if (s_turn_anim > 0.0f) {
+            s_turn_anim -= dt * 8.0f;
+            if (s_turn_anim <= 0.0f) {
+                s_turn_anim = 0.0f;
+                dirty = 2;
+            } else {
+                dirty = 1;
+            }
+        }
+
         if (dirty > 0) {
-            draw_reader_frame(book, show_chapters, chap_sel, chap_scroll, show_hint, toast);
+            draw_reader_frame(book, menu_open, menu_tab, chap_sel, chap_scroll, bmk_sel, opt_sel, toast);
             dirty--;
         } else {
-            /* Battery-saving idle: zero GPU redraws and hardware WAIT sleep between polls */
-            (void)last_input;
+            books_set_cpu_fast(0);
+            if (g_screen_off > 0 && (now - last_input) >= (u64)SCREEN_OFF_S[g_screen_off] * 1000000ULL) {
+                book->saved_off = s_cur_off;
+                save_prefs_and_positions(all_books, nbooks);
+                if (sys_display(0)) {
+                    dark = 1;
+                } else {
+                    gfx_begin(RGBA(0, 0, 0, 255));
+                    gfx_end();
+                    dark = 2;
+                }
+                continue;
+            }
 #ifdef PSP5_TEST
             testrun_frame(NULL);
 #endif
@@ -1452,6 +2018,10 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
         }
     }
 
+    if (dark == 1)
+        sys_display(1);
+    books_set_cpu_fast(1);
+    font_set_serif(0);
     book->saved_off = s_cur_off;
     save_prefs_and_positions(all_books, nbooks);
     free_book();
@@ -1564,6 +2134,8 @@ void books_run(volatile int *running)
         }
     }
 
+    books_set_cpu_fast(1);
+    font_set_serif(0);
     sys_home_release();
     free_book_covers();
     save_prefs_and_positions(s_books, nbooks);
