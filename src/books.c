@@ -144,9 +144,11 @@ static float text_bottom(void) { return v_h() - 36.0f; }
 static float footer_y(void) { return v_h() - 26.0f; }
 static int   chap_vis(void) { return s_rot == 0 ? 8 : 16; }
 static int picker_cols(void) { return s_rot == 0 ? 5 : 3; }
+static float picker_row_h(void) { return s_rot == 0 ? 98.0f : 108.0f; }
+static float picker_y0(void)    { return s_rot == 0 ? 49.0f : 54.0f; }
 static int picker_rows(void)
 {
-    int r = (int)((text_bottom() - 4.0f - 48.0f) / 94.0f);
+    int r = (int)((text_bottom() - picker_y0() + 10.0f) / picker_row_h());
     return r < 1 ? 1 : r;
 }
 
@@ -1154,16 +1156,16 @@ static void draw_cover(const BookEntry *b, int idx, float x, float y, float w, f
     r_rect(fx + fw - 1.0f, fy, 1.0f, fh, RGBA(0, 0, 0, 70));
     r_rect(fx, fy + fh - 1.0f, fw, 1.0f, RGBA(0, 0, 0, 70));
 
-    /* Reading progress bar neatly below the shelf line */
+    /* Reading progress bar below cover */
     if (b->saved_off > 0 && b->size > 0) {
         int pct = (int)((float)b->saved_off / (float)b->size * 100.0f);
         if (pct > 100) pct = 100;
         if (pct > 0) {
-            r_rect(fx, y_orig + h + 5.0f, fw, 2.0f, RGBA(255, 255, 255, 34));
-            r_rect(fx, y_orig + h + 5.0f, fw * pct / 100.0f, 2.0f, ac);
+            r_rect(fx, y_orig + h + 4.5f, fw, 2.0f, RGBA(255, 255, 255, 34));
+            r_rect(fx, y_orig + h + 4.5f, fw * pct / 100.0f, 2.0f, ac);
         }
     } else if (selected) {
-        r_rect(fx + fw * 0.2f, y_orig + h + 5.0f, fw * 0.6f, 1.5f, COLOR_ALPHA(ac, 180));
+        r_rect(fx + fw * 0.2f, y_orig + h + 4.5f, fw * 0.6f, 1.5f, COLOR_ALPHA(ac, 180));
     }
 }
 
@@ -1204,16 +1206,15 @@ static void draw_picker(const BookEntry *books, int nbooks, int sel, int scroll)
     } else {
         const int cols = picker_cols();
         const int rows = picker_rows();
-        const float cw = 56.0f, ch = 78.0f, row_h = 94.0f, y0 = 48.0f;
+        const float cw = s_rot == 0 ? 54.0f : 56.0f;
+        const float ch = s_rot == 0 ? 74.0f : 78.0f;
+        const float row_h = picker_row_h();
+        const float y0 = picker_y0();
         const float cell_w = max_w / (float)cols;
         for (int r = 0; r < rows; r++) {
             int row_first = (scroll + r) * cols;
             if (row_first >= nbooks)
                 break;
-            /* Subtle bookshelf ledge beneath each visible row */
-            float y_shelf = y0 + r * row_h + ch + 1.0f;
-            r_rect(px_m, y_shelf, max_w, 1.0f, RGBA(255, 255, 255, 24));
-            r_grad_v(px_m, y_shelf + 1.0f, max_w, 6.0f, RGBA(0, 0, 0, 95), RGBA(0, 0, 0, 0));
             for (int c = 0; c < cols; c++) {
                 int idx = row_first + c;
                 if (idx >= nbooks)
@@ -1223,7 +1224,7 @@ static void draw_picker(const BookEntry *books, int nbooks, int sel, int scroll)
                 draw_cover(&books[idx], idx, cx, cy, cw, ch, th, idx == sel);
                 char fit[96];
                 text_ellipsis(fit, sizeof(fit), books[idx].title, 0.44f, cell_w - 4.0f);
-                r_text(cx + (cw - 4.5f) * 0.5f, cy + ch + 16.5f, 0.44f, idx == sel,
+                r_text(cx + (cw - 4.5f) * 0.5f, cy + ch + (s_rot == 0 ? 15.0f : 16.0f), 0.44f, idx == sel,
                        idx == sel ? th->heading : th->dim, ALIGN_CENTER, fit);
             }
         }

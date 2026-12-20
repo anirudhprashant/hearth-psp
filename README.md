@@ -51,7 +51,7 @@ It adds a **dynamic time-of-day theme system**, a **standalone hardware-accelera
 
 - **Native Books reader (`ms0:/BOOKS/*.txt`) with 3D hardcover covers**
   - Single-read RAM loading with visible-page word wrapping and `##` chapter navigation (`Triangle`).
-  - Place a matching `<Title>.jpg`, `.jpeg`, or `.png` next to `<Title>.txt` in `ms0:/BOOKS/` (or in `ms0:/PSP5/covers/`). Hearth decodes and resizes it to exact 2× (`112×156`) for crisp typography and renders it as a **3D physical hardcover** with beveled ivory right/bottom page blocks, leaf striations, extending back-cover board, 3-stop cylindrical spine lighting, bookshelf ledges, and a 3px lift + ambient accent glow when selected.
+  - Place a matching `<Title>.jpg`, `.jpeg`, or `.png` next to `<Title>.txt` in `ms0:/BOOKS/` (or in `ms0:/PSP5/covers/`). Hearth decodes and resizes it to exact 2× (`112×156`) for crisp typography and renders it as a **3D physical hardcover** with beveled ivory right/bottom page blocks, leaf striations, extending back-cover board, 3-stop cylindrical spine lighting, and a 3px lift + ambient accent glow when selected.
   - Falls back to generated colored covers when no cover image is provided.
   - **Both-hand Portrait rotation (`START`):** cycles Landscape → Portrait (CW) → Portrait (CCW), remapping D-pad automatically.
   - Night, Sepia, and Boreal reader themes, 3 font sizes (`Up`/`Down`), battery-saving idle, and saved reading progress in `ms0:/PSP5/books.pos`.
