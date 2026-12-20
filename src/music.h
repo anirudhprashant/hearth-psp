@@ -47,4 +47,21 @@ int music_current(void);      /* index för aktuell låt, -1 = ingen */
 float music_elapsed(void);    /* sekunder */
 float music_duration(void);   /* sekunder (uppskattat), 0 = okänt */
 
+/* Mood / M3U playlists (ms0:/MUSIC/Playlists and ms0:/MUSIC root) */
+#define MUSIC_SPEC_BANDS 16
+
+typedef struct {
+    char name[48];
+    char desc[72];
+    u32  color;   /* 0x00RRGGBB custom mood accent, 0 = use theme accent */
+    int  count;
+} PlaylistInfo;
+
+int music_playlist_count(void);
+const PlaylistInfo *music_playlist_info(int pl);
+int music_playlist_track(int pl, int pos);       /* returns global track index, or -1 */
+int music_active_playlist(void);                 /* active playlist index, or -1 = library */
+void music_play_playlist(int pl, int pos);       /* play track at pos inside playlist pl */
+void music_spectrum(float out[MUSIC_SPEC_BANDS]); /* 0..1 live smoothed spectrum */
+
 #endif

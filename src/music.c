@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <math.h>
 #include "music.h"
 #include "system.h"
 #include "config.h"
@@ -55,10 +56,111 @@ static int s_scan_count, s_scan_cap;
 
 /* --- kommandon från gränssnittet (en skrivare, en läsare) --- */
 
-enum { CMD_PLAY, CMD_PAUSE, CMD_STOP, CMD_NEXT, CMD_PREV, CMD_SEEK };
+enum { CMD_PLAY, CMD_PAUSE, CMD_STOP, CMD_NEXT, CMD_PREV, CMD_SEEK, CMD_PLAY_PL };
 #define QUEUE 16
 static volatile int s_q_cmd[QUEUE], s_q_arg[QUEUE];
 static volatile int s_q_head, s_q_tail; /* head skrivs bara av UI, tail bara av tråden */
+
+/* --- playlists (.m3u / .m3u8) --- */
+#define MAX_PLAYLISTS 32
+#define MAX_PL_TRACKS 256
+
+typedef struct {
+    PlaylistInfo info;
+    short tracks[MAX_PL_TRACKS];
+} Playlist;
+
+static Playlist s_playlists[MAX_PLAYLISTS];
+static volatile int s_pl_count;
+static volatile int s_active_pl = -1;
+static int s_pl_pos;
+static int s_prev_pl_pos = -1;
+
+/* --- live 16-band audio spectrum (computed on player thread, read by UI) --- */
+#define SPEC_WIN 64
+static float s_spec_cos[MUSIC_SPEC_BANDS][SPEC_WIN];
+static float s_spec_sin[MUSIC_SPEC_BANDS][SPEC_WIN];
+static float s_spec_hann[SPEC_WIN];
+static int s_spec_inited;
+static volatile float s_spec[MUSIC_SPEC_BANDS];
+
+static void init_spectrum(void)
+{
+    if (s_spec_inited)
+        return;
+    /* Logarithmic frequency bank across 128-sample window (step=2, fs_eff=22050 Hz)
+     * covering ~80 Hz sub-bass up to ~10 kHz air/hi-hats. */
+    static const float freqs[MUSIC_SPEC_BANDS] = {
+        80, 120, 170, 235, 325, 445, 610, 830,
+        1130, 1540, 2080, 2800, 3750, 5000, 6650, 8800
+    };
+    const float fs_eff = 22050.0f;
+    const float two_pi = 6.2831853f;
+    for (int n = 0; n < SPEC_WIN; n++)
+        s_spec_hann[n] = 0.5f - 0.5f * cosf(two_pi * n / (SPEC_WIN - 1));
+    for (int b = 0; b < MUSIC_SPEC_BANDS; b++) {
+        float w = two_pi * freqs[b] / fs_eff;
+        for (int n = 0; n < SPEC_WIN; n++) {
+            s_spec_cos[b][n] = cosf(w * n);
+            s_spec_sin[b][n] = sinf(w * n);
+        }
+    }
+    s_spec_inited = 1;
+}
+
+static void clear_spectrum(void)
+{
+    for (int b = 0; b < MUSIC_SPEC_BANDS; b++)
+        s_spec[b] = 0.0f;
+}
+
+static void update_spectrum(const short *pcm, int samples, int ch)
+{
+    if (!s_spec_inited || !pcm || samples < SPEC_WIN * 2)
+        return;
+    if (ch < 1) ch = 1;
+    if (ch > 2) ch = 2;
+
+    int offset = (samples - SPEC_WIN * 2) / 2;
+    float x[SPEC_WIN];
+    float rms = 0.0f;
+    for (int n = 0; n < SPEC_WIN; n++) {
+        int i = (offset + n * 2) * ch;
+        float v = (ch == 2 ? ((float)pcm[i] + (float)pcm[i + 1]) * 0.5f : (float)pcm[i]) * (1.0f / 32768.0f);
+        rms += v * v;
+        x[n] = v * s_spec_hann[n];
+    }
+    rms = sqrtf(rms / SPEC_WIN);
+
+    /* Low-frequency RMS energy helps bands 0-2 punch hard on kick drums */
+    float low_e = rms * 2.8f;
+    if (low_e > 1.0f) low_e = 1.0f;
+
+    for (int b = 0; b < MUSIC_SPEC_BANDS; b++) {
+        float re = 0.0f, im = 0.0f;
+        const float *cs = s_spec_cos[b];
+        const float *sn = s_spec_sin[b];
+        for (int n = 0; n < SPEC_WIN; n++) {
+            float xn = x[n];
+            re += xn * cs[n];
+            im += xn * sn[n];
+        }
+        float mag = sqrtf(re * re + im * im) * (2.0f / SPEC_WIN);
+        /* Gentle pink-noise tilt so mids/highs dance cleanly alongside bass */
+        float tilt = 1.0f + (float)b * 0.21f;
+        float val = log1pf(mag * 13.0f * tilt) * (1.0f / 2.25f);
+        if (b < 2) {
+            float blend = (b == 0) ? 0.55f : 0.35f;
+            val = val * (1.0f - blend) + low_e * blend;
+        }
+        if (val > 1.0f) val = 1.0f;
+        if (val < 0.0f) val = 0.0f;
+
+        float prev = s_spec[b];
+        /* Fast attack, smooth exponential decay */
+        s_spec[b] = val > prev ? (prev + (val - prev) * 0.72f) : (prev * 0.80f + val * 0.20f);
+    }
+}
 
 /* --- tillstånd som tråden skriver och UI läser --- */
 
@@ -501,6 +603,8 @@ static int needs_cjk(const char *t)
     return 0;
 }
 
+static void scan_playlists(void);
+
 /* Körs i spelartråden innan något spelas: bygger listan och publicerar den färdig. */
 static void scan_library(void)
 {
@@ -540,6 +644,210 @@ static void scan_library(void)
     s_count = s_scan_count;
     s_gen++;
     s_scan_items = NULL;
+    scan_playlists();
+}
+
+/* --- M3U / M3U8 mood playlist scanner (runs on player thread after track scan) --- */
+
+static int cmp_playlists(const void *a, const void *b)
+{
+    return strcasecmp(((const Playlist *)a)->info.name, ((const Playlist *)b)->info.name);
+}
+
+static void norm_slashes(char *s)
+{
+    for (; *s; s++)
+        if (*s == '\\')
+            *s = '/';
+}
+
+/* Collapse "." and ".." segments in place (preserves leading "ms0:/" / "ef0:/"). */
+static void norm_path(char *path)
+{
+    norm_slashes(path);
+    char prefix[8] = "";
+    char *p = path;
+    if (!strncasecmp(path, "ms0:/", 5) || !strncasecmp(path, "ef0:/", 5)) {
+        memcpy(prefix, path, 5);
+        prefix[5] = 0;
+        p = path + 5;
+    }
+    char *segs[24];
+    int nseg = 0;
+    char *tok = p;
+    while (*tok) {
+        while (*tok == '/') tok++;
+        if (!*tok) break;
+        char *start = tok;
+        while (*tok && *tok != '/') tok++;
+        char saved = *tok;
+        *tok = 0;
+        if (strcmp(start, ".") == 0) {
+            /* skip */
+        } else if (strcmp(start, "..") == 0) {
+            if (nseg > 0) nseg--;
+        } else if (nseg < 24) {
+            segs[nseg++] = start;
+        }
+        if (saved) *tok = saved;
+    }
+    static char tmp[320];
+    int len = snprintf(tmp, sizeof(tmp), "%s", prefix);
+    for (int i = 0; i < nseg && len < (int)sizeof(tmp) - 2; i++) {
+        if (i > 0) tmp[len++] = '/';
+        int sl = strlen(segs[i]);
+        if (len + sl >= (int)sizeof(tmp)) break;
+        memcpy(tmp + len, segs[i], sl);
+        len += sl;
+    }
+    tmp[len] = 0;
+    snprintf(path, 320, "%s", tmp);
+}
+
+static int find_track_by_path(const char *cand)
+{
+    for (int i = 0; i < s_count; i++)
+        if (!strcasecmp(s_items[i].t.path, cand))
+            return i;
+    return -1;
+}
+
+static int find_track_by_base(const char *path)
+{
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (!*base) return -1;
+    for (int i = 0; i < s_count; i++) {
+        const char *tb = strrchr(s_items[i].t.path, '/');
+        tb = tb ? tb + 1 : s_items[i].t.path;
+        if (!strcasecmp(tb, base))
+            return i;
+    }
+    return -1;
+}
+
+static void parse_playlist_file(const char *dir, const char *fname, Playlist *pl)
+{
+    static char pl_buf[16384];
+    static char full[320];
+    static char cand[320];
+    snprintf(full, sizeof(full), "%s/%s", dir, fname);
+    SceUID fd = sceIoOpen(full, PSP_O_RDONLY, 0);
+    if (fd < 0) return;
+    int got = sceIoRead(fd, pl_buf, sizeof(pl_buf) - 1);
+    sceIoClose(fd);
+    if (got <= 0) return;
+    pl_buf[got] = 0;
+
+    memset(pl, 0, sizeof(*pl));
+    /* Default display name: filename without extension */
+    snprintf(pl->info.name, sizeof(pl->info.name), "%s", fname);
+    char *dot = strrchr(pl->info.name, '.');
+    if (dot) *dot = 0;
+
+    /* Root prefix (ms0: or ef0:) */
+    const char *root = !strncasecmp(dir, "ef0:", 4) ? "ef0:/MUSIC" : "ms0:/MUSIC";
+
+    char *p = pl_buf;
+    while (*p && pl->info.count < MAX_PL_TRACKS) {
+        char *eol = strchr(p, '\n');
+        if (eol) *eol = 0;
+        char *cr = strchr(p, '\r');
+        if (cr) *cr = 0;
+        /* Strip UTF-8 BOM on first line */
+        if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF)
+            p += 3;
+        trim(p);
+        if (!*p) {
+            /* empty */
+        } else if (p[0] == '#') {
+            if (!strncasecmp(p, "#PLAYLIST:", 10)) {
+                char *v = p + 10;
+                trim(v);
+                if (*v) snprintf(pl->info.name, sizeof(pl->info.name), "%s", v);
+            } else if (!strncasecmp(p, "#EXTDESC:", 9)) {
+                char *v = p + 9;
+                trim(v);
+                snprintf(pl->info.desc, sizeof(pl->info.desc), "%s", v);
+            } else if (!strncasecmp(p, "#EXTCOLOR:", 10)) {
+                char *v = p + 10;
+                trim(v);
+                if (*v == '#') v++;
+                u32 rgb = (u32)strtoul(v, NULL, 16) & 0xFFFFFFU;
+                if (rgb) pl->info.color = rgb;
+            }
+        } else {
+            int idx = -1;
+            if (!strncasecmp(p, "ms0:/", 5) || !strncasecmp(p, "ef0:/", 5)) {
+                snprintf(cand, sizeof(cand), "%s", p);
+                norm_path(cand);
+                idx = find_track_by_path(cand);
+            } else {
+                snprintf(cand, sizeof(cand), "%s/%s", dir, p);
+                norm_path(cand);
+                idx = find_track_by_path(cand);
+                if (idx < 0) {
+                    snprintf(cand, sizeof(cand), "%s/%s", root, p);
+                    norm_path(cand);
+                    idx = find_track_by_path(cand);
+                }
+            }
+            if (idx < 0) {
+                norm_slashes(p);
+                idx = find_track_by_base(p);
+            }
+            if (idx >= 0) {
+                int dup = 0;
+                for (int k = 0; k < pl->info.count; k++)
+                    if (pl->tracks[k] == (short)idx) { dup = 1; break; }
+                if (!dup)
+                    pl->tracks[pl->info.count++] = (short)idx;
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+}
+
+static void scan_playlist_dir(const char *dir, int *out_n)
+{
+    SceUID d = sceIoDopen(dir);
+    if (d < 0) return;
+    SceIoDirent ent;
+    memset(&ent, 0, sizeof(ent));
+    while (*out_n < MAX_PLAYLISTS && !s_quit && sceIoDread(d, &ent) > 0) {
+        if (ent.d_name[0] == '.' || FIO_S_ISDIR(ent.d_stat.st_mode)) {
+            memset(&ent, 0, sizeof(ent));
+            continue;
+        }
+        const char *ext = strrchr(ent.d_name, '.');
+        if (ext && (!strcasecmp(ext, ".m3u") || !strcasecmp(ext, ".m3u8"))) {
+            Playlist *pl = &s_playlists[*out_n];
+            parse_playlist_file(dir, ent.d_name, pl);
+            if (pl->info.count > 0)
+                (*out_n)++;
+        }
+        memset(&ent, 0, sizeof(ent));
+    }
+    sceIoDclose(d);
+}
+
+static void scan_playlists(void)
+{
+    int n = 0;
+    if (s_count > 0) {
+        if (!sys_ms_is_ef()) {
+            scan_playlist_dir("ms0:/MUSIC/Playlists", &n);
+            scan_playlist_dir("ms0:/MUSIC", &n);
+        }
+        scan_playlist_dir("ef0:/MUSIC/Playlists", &n);
+        scan_playlist_dir("ef0:/MUSIC", &n);
+    }
+    if (n > 1)
+        qsort(s_playlists, n, sizeof(Playlist), cmp_playlists);
+    s_pl_count = n;
+    if (s_active_pl >= n)
+        s_active_pl = -1;
 }
 
 int music_count(void)
@@ -824,6 +1132,7 @@ static int play_aac_frame(void)
     s_out_idx ^= 1;
     if (!src_reserve(AAC_SAMPLES, s_rate))
         return -1;
+    update_spectrum(out, AAC_SAMPLES, s_channels > 0 ? s_channels : 2);
     sceAudioSRCOutputBlocking(PSP_AUDIO_VOLUME_MAX, out);
     s_elapsed = (float)s_m4a.cur * AAC_SAMPLES / s_rate;
     return 1;
@@ -998,6 +1307,7 @@ static int play_frame(void)
         memset(o + samples * 2, 0, (s_src_samples - samples) * 4);
         out = o;
     }
+    update_spectrum((const short *)out, samples, out == pcm ? out_ch : 2);
     sceAudioSRCOutputBlocking(PSP_AUDIO_VOLUME_MAX, out);
     int sum = sceMp3GetSumDecodedSample(s_handle);
     if (sum >= 0 && s_rate > 0)
@@ -1031,7 +1341,9 @@ static void stop_playback(void)
 {
     close_track();
     src_release();
+    clear_spectrum();
     s_current = -1;
+    s_active_pl = -1;
     s_state = MUSIC_STOPPED;
     s_elapsed = s_duration = 0;
 }
@@ -1039,9 +1351,31 @@ static void stop_playback(void)
 /* shortcut: blandat minns bara en låt bakåt – räcker för ◀ direkt efter ett byte */
 static int s_prev_played = -1;
 
-/* Nästa låt: i ordning (efter sista: stopp, eller första med upprepa alla) eller, blandat, en slumpad annan låt. */
+/* Nästa låt: i aktiv spellista om en sådan spelas, annars i hela biblioteket. */
 static void advance(void)
 {
+    int pl = s_active_pl;
+    if (pl >= 0 && pl < s_pl_count) {
+        int pc = s_playlists[pl].info.count;
+        if (pc <= 0) {
+            stop_playback();
+            return;
+        }
+        int next = s_pl_pos + 1 < pc ? s_pl_pos + 1 : g_repeat == 1 ? 0 : -1;
+        if (g_shuffle && pc > 1)
+            do
+                next = rand() % pc;
+            while (next == s_pl_pos);
+        if (next < 0) {
+            stop_playback();
+            return;
+        }
+        s_prev_pl_pos = s_pl_pos;
+        s_prev_played = s_current;
+        s_pl_pos = next;
+        start_at(s_playlists[pl].tracks[next]);
+        return;
+    }
     int next = s_current + 1 < s_count ? s_current + 1 : g_repeat == 1 ? 0 : -1;
     if (g_shuffle && s_count > 1)
         do
@@ -1059,12 +1393,26 @@ static void handle_command(int cmd, int arg)
 {
     switch (cmd) {
     case CMD_PLAY:
+        s_active_pl = -1;
+        s_prev_pl_pos = -1;
         start_at(arg);
         break;
+    case CMD_PLAY_PL: {
+        int pl = (arg >> 12) & 0xFF;
+        int pos = arg & 0xFFF;
+        if (pl >= 0 && pl < s_pl_count && pos >= 0 && pos < s_playlists[pl].info.count) {
+            s_active_pl = pl;
+            s_pl_pos = pos;
+            s_prev_pl_pos = -1;
+            start_at(s_playlists[pl].tracks[pos]);
+        }
+        break;
+    }
     case CMD_PAUSE:
-        if (s_state == MUSIC_PLAYING)
+        if (s_state == MUSIC_PLAYING) {
             s_state = MUSIC_PAUSED;
-        else if (s_state == MUSIC_PAUSED)
+            clear_spectrum();
+        } else if (s_state == MUSIC_PAUSED)
             s_state = MUSIC_PLAYING;
         break;
     case CMD_STOP:
@@ -1074,9 +1422,24 @@ static void handle_command(int cmd, int arg)
         if (s_current >= 0)
             advance();
         break;
-    case CMD_PREV:
+    case CMD_PREV: {
         if (s_current < 0)
             break;
+        int pl = s_active_pl;
+        if (pl >= 0 && pl < s_pl_count) {
+            int pc = s_playlists[pl].info.count;
+            if (g_shuffle && s_elapsed <= 3.0f && s_prev_pl_pos >= 0 && s_prev_pl_pos < pc) {
+                int prev = s_prev_pl_pos;
+                s_prev_pl_pos = -1;
+                s_pl_pos = prev;
+                start_at(s_playlists[pl].tracks[prev]);
+                break;
+            }
+            if (s_elapsed <= 3.0f && s_pl_pos > 0)
+                s_pl_pos--;
+            start_at(s_playlists[pl].tracks[s_pl_pos]);
+            break;
+        }
         if (g_shuffle && s_elapsed <= 3.0f && s_prev_played >= 0 && s_prev_played < s_count) {
             int prev = s_prev_played;
             s_prev_played = -1;
@@ -1085,6 +1448,7 @@ static void handle_command(int cmd, int arg)
         }
         start_at(s_elapsed > 3.0f || s_current == 0 ? s_current : s_current - 1);
         break;
+    }
     case CMD_SEEK: /* arg = millisekunder; förbi slutet = nästa låt */
         if (s_current >= 0 && seek_to(arg / 1000.0f) < 0)
             advance();
@@ -1161,6 +1525,11 @@ void music_init(void)
         return;
     srand(sceKernelGetSystemTimeLow()); /* blandad uppspelning */
     s_prev_played = -1;
+    s_prev_pl_pos = -1;
+    s_active_pl = -1;
+    s_pl_count = 0;
+    init_spectrum();
+    clear_spectrum();
     /* utan angiven SDK-version godtar sceMp3 bara 44,1 kHz (48 kHz m.fl. avvisas) */
     if (sceKernelGetCompiledSdkVersion() == 0)
         sceKernelSetCompiledSdkVersion(0x06060010);
@@ -1226,6 +1595,9 @@ void music_term(void)
     s_scan_items = NULL;
     s_scanning = 0;
     s_cjk = 0;
+    s_pl_count = 0;
+    s_active_pl = -1;
+    clear_spectrum();
     s_gen++;
     s_state = MUSIC_STOPPED;
     s_current = -1;
@@ -1263,3 +1635,38 @@ int music_state(void)      { return s_state; }
 int music_current(void)    { return s_current; }
 float music_elapsed(void)  { return s_elapsed; }
 float music_duration(void) { return s_duration; }
+
+int music_playlist_count(void) { return s_pl_count; }
+
+const PlaylistInfo *music_playlist_info(int pl)
+{
+    return (pl >= 0 && pl < s_pl_count) ? &s_playlists[pl].info : NULL;
+}
+
+int music_playlist_track(int pl, int pos)
+{
+    if (pl < 0 || pl >= s_pl_count)
+        return -1;
+    if (pos < 0 || pos >= s_playlists[pl].info.count)
+        return -1;
+    return s_playlists[pl].tracks[pos];
+}
+
+int music_active_playlist(void) { return s_active_pl; }
+
+void music_play_playlist(int pl, int pos)
+{
+    if (pl >= 0 && pl < s_pl_count && pos >= 0 && pos < s_playlists[pl].info.count)
+        push(CMD_PLAY_PL, ((pl & 0xFF) << 12) | (pos & 0xFFF));
+}
+
+void music_spectrum(float out[MUSIC_SPEC_BANDS])
+{
+    if (s_state != MUSIC_PLAYING) {
+        for (int b = 0; b < MUSIC_SPEC_BANDS; b++)
+            out[b] = 0.0f;
+        return;
+    }
+    for (int b = 0; b < MUSIC_SPEC_BANDS; b++)
+        out[b] = s_spec[b];
+}

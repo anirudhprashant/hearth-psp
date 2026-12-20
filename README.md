@@ -18,6 +18,10 @@ It adds a **dynamic time-of-day theme system**, a **standalone hardware-accelera
 |---|---|
 | ![Movies poster grid](docs/screenshots/movies.png) | ![Standalone hardware MP4 player HUD](docs/screenshots/player.png) |
 
+| Mood Playlists | Fullscreen Now Playing (Vinyl + Live Spectrum) |
+|---|---|
+| ![Music mood playlists with frosted glass Now Playing card](docs/screenshots/music-playlists.png) | ![Fullscreen Now Playing with spinning vinyl and 16-band live spectrum](docs/screenshots/music-full.png) |
+
 | Settings | Cross-Media Search |
 |---|---|
 | ![Settings screen with dynamic accents](docs/screenshots/settings.png) | ![Cross-media search screen](docs/screenshots/search.png) |
@@ -56,8 +60,10 @@ It adds a **dynamic time-of-day theme system**, a **standalone hardware-accelera
   - **Both-hand Portrait rotation (`START`):** cycles Landscape → Portrait (CW) → Portrait (CCW), remapping D-pad automatically.
   - Night, Sepia, and Boreal reader themes, 3 font sizes (`Up`/`Down`), battery-saving idle, and saved reading progress in `ms0:/PSP5/books.pos`.
 
-- **Cross-media Search & Library polish**
+- **Cross-media Search, Mood Playlists & Live Spectrum Music Player**
   - Search across Games/Apps, Music, Movies, and Books in one place.
+  - Native `.m3u` / `.m3u8` **Mood Playlists** from `ms0:/MUSIC/Playlists/` with optional `#PLAYLIST:`, `#EXTDESC:`, and `#EXTCOLOR:RRGGBB` headers, scoped playback queue (Next/Prev/Shuffle/Repeat stay inside the active playlist), and 4-view navigation (`Tracks · Playlists · Albums · Artists`).
+  - Real-time **16-band DFT audio spectrum visualizer** with peak-hold caps and mirrored reflection, album-art/mood dominant-color ambient washes, frosted glass rows, and a **spinning vinyl record** in fullscreen Now Playing (`START`).
   - Folder-grouped Movies poster grid with year badges and 2-line wrapped titles.
   - **Campfire** idle mode when charging/on power.
 

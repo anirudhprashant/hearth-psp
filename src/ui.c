@@ -54,11 +54,18 @@
 #define GRID_ROWS  3       /* hela rader som syns */
 #define GRID_BOTTOM 234.0f /* rutnätet klipps här, ovanför titel och knapptips */
 
-/* musik: låtlista till vänster, "spelas nu" till höger */
+/* bilder: lista till vänster, förhandsvisning till höger */
 #define MLIST_Y    50.0f
 #define MROW_H     26.0f
 #define MROWS      7
 #define PANEL_X    306.0f
+
+/* musik: sub-tabs + frosted glass list on left, live Now Playing card on right */
+#define MUS_TAB_Y   40.0f
+#define MUS_LIST_Y  62.0f
+#define MUS_ROW_H   28.0f
+#define MUS_ROWS    6
+#define MUS_PANEL_X 302.0f
 
 #define BG_DELAY   0.18f /* stå still så här länge innan bakgrunden laddas */
 #define BG_FADE    3.5f  /* övertoningshastighet (1/s) */
@@ -828,11 +835,17 @@ void ui_init(Ui *ui, const EntryList *list, int confirm_circle, int can_launch, 
     ui->label_for = -999;
     ui->lib_label_for = -2;
     ui->cover_for = -2;
+    ui->cover_col_for = -2;
+    ui->music_pl = -1;
     ui->pic_tex_for = -1;
     ui->vid_thumb_for = -1;
     ui->search_launch_idx = -1;
     ui->tab_anim = 1;
     ui->accent[0] = ui->accent[1] = ui->accent[2] = 120;
+    u32 ta = theme_accent_cur();
+    ui->music_tint[0] = (float)(ta & 0xFF);
+    ui->music_tint[1] = (float)((ta >> 8) & 0xFF);
+    ui->music_tint[2] = (float)((ta >> 16) & 0xFF);
     ui->cat_bg_for = -1;
     ui->layout = g_layout;
     collect_cats(list); /* last_load letar kategorierna med namn */
@@ -1241,6 +1254,65 @@ static void update_background(Ui *ui, float dt)
     }
 }
 
+static u32 extract_cover_color(const Texture *tex)
+{
+    if (!tex || !tex->data || tex->w <= 0 || tex->h <= 0 || tex->psm != GU_PSM_8888)
+        return 0;
+    const u32 *px = (const u32 *)tex->data;
+    int sx = tex->w > 16 ? tex->w / 16 : 1;
+    int sy = tex->h > 16 ? tex->h / 16 : 1;
+    float rsum = 0, gsum = 0, bsum = 0, wsum = 0;
+    for (int y = sy / 2; y < tex->h; y += sy) {
+        for (int x = sx / 2; x < tex->w; x += sx) {
+            u32 c = px[y * tex->stride + x];
+            float r = (float)(c & 0xFF);
+            float g = (float)((c >> 8) & 0xFF);
+            float b = (float)((c >> 16) & 0xFF);
+            float mx = fmaxf(r, fmaxf(g, b));
+            float mn = fminf(r, fminf(g, b));
+            if (mx < 32.0f || mn > 235.0f)
+                continue;
+            float sat = mx > 1.0f ? (mx - mn) / mx : 0.0f;
+            float w = 0.25f + sat * sat * 2.5f;
+            rsum += r * w;
+            gsum += g * w;
+            bsum += b * w;
+            wsum += w;
+        }
+    }
+    if (wsum < 0.01f)
+        return 0;
+    float r = rsum / wsum, g = gsum / wsum, b = bsum / wsum;
+    /* Gently normalize brightness so dark/muted covers still produce a tasteful glow */
+    float mx = fmaxf(r, fmaxf(g, b));
+    if (mx > 1.0f && mx < 180.0f) {
+        float sc = 180.0f / mx;
+        r = fminf(255.0f, r * sc);
+        g = fminf(255.0f, g * sc);
+        b = fminf(255.0f, b * sc);
+    }
+    return RGBA((int)r, (int)g, (int)b, 255);
+}
+
+static u32 rgb_hex_to_abgr(u32 rgb)
+{
+    return RGBA((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, 255);
+}
+
+static u32 music_tint_col(const Ui *ui, float a)
+{
+    return RGBA((int)clampf(ui->music_tint[0], 0, 255),
+                (int)clampf(ui->music_tint[1], 0, 255),
+                (int)clampf(ui->music_tint[2], 0, 255),
+                (int)(255 * clampf(a, 0, 1)));
+}
+
+static u32 active_mood_color(int pl)
+{
+    const PlaylistInfo *pi = pl >= 0 ? music_playlist_info(pl) : NULL;
+    return (pi && pi->color) ? rgb_hex_to_abgr(pi->color) : 0;
+}
+
 /* Omslaget till låten som spelas: begärs när låten byts och tonas in när det är laddat.
  * Det stora (helskärmsvyn) begärs först när det lilla är hämtat – laddaren har en plats. */
 static void update_cover(Ui *ui, float dt)
@@ -1251,6 +1323,8 @@ static void update_cover(Ui *ui, float dt)
         tex_free(ui->cover_big);
         ui->cover = ui->cover_big = NULL;
         ui->cover_for = cur;
+        ui->cover_col_for = -2;
+        ui->cover_col = 0;
         ui->cover_got = 0;
         ui->cover_fade = 0;
         if (cur >= 0)
@@ -1262,6 +1336,8 @@ static void update_cover(Ui *ui, float dt)
         if (idx == ui->cover_for && !big && !(ui->cover_got & 1)) {
             ui->cover = tex;
             ui->cover_got |= 1;
+            ui->cover_col = extract_cover_color(tex);
+            ui->cover_col_for = idx;
         } else if (idx == ui->cover_for && big && !ui->cover_big) {
             ui->cover_big = tex;
         } else {
@@ -1274,6 +1350,47 @@ static void update_cover(Ui *ui, float dt)
     }
     if (ui->cover)
         ui->cover_fade = clampf(ui->cover_fade + dt * 4, 0, 1);
+
+    /* Smoothly animate ambient music tint: mood color (when browsing/playing a playlist)
+     * or dominant album-art color, falling back to theme accent. */
+    u32 target = 0;
+    int apl = music_active_playlist();
+    if (ui->tab == TAB_MUSIC && ui->music_view == 1) {
+        target = active_mood_color(ui->pl_sel);
+    } else if (ui->tab == TAB_MUSIC && ui->music_view == 0 && ui->music_pl >= 0) {
+        target = active_mood_color(ui->music_pl);
+    }
+    if (!target && ui->cover && ui->cover_col_for == cur && ui->cover_col)
+        target = ui->cover_col;
+    if (!target && apl >= 0)
+        target = active_mood_color(apl);
+    if (!target)
+        target = theme_accent_cur();
+    ui->music_tint[0] = approach(ui->music_tint[0], (float)(target & 0xFF), 4.8f, dt);
+    ui->music_tint[1] = approach(ui->music_tint[1], (float)((target >> 8) & 0xFF), 4.8f, dt);
+    ui->music_tint[2] = approach(ui->music_tint[2], (float)((target >> 16) & 0xFF), 4.8f, dt);
+
+    /* Update spinning vinyl animation + smooth 16-band spectrum & peak hold caps */
+    int playing = (music_state() == MUSIC_PLAYING && cur >= 0);
+    float slide_t = (playing && ui->music_full) ? 1.0f : 0.0f;
+    ui->vinyl_slide = approach(ui->vinyl_slide, slide_t, 6.5f, dt);
+    if (playing) {
+        ui->vinyl_angle += dt * 1.45f;
+        if (ui->vinyl_angle > 6.2831853f)
+            ui->vinyl_angle -= 6.2831853f;
+    }
+
+    float raw[MUSIC_SPEC_BANDS];
+    music_spectrum(raw);
+    for (int b = 0; b < MUSIC_SPEC_BANDS; b++) {
+        float tgt = playing ? raw[b] : 0.0f;
+        float rate = tgt > ui->spec_vis[b] ? 24.0f : 8.5f;
+        ui->spec_vis[b] = approach(ui->spec_vis[b], tgt, rate, dt);
+        if (ui->spec_vis[b] >= ui->spec_peak[b])
+            ui->spec_peak[b] = ui->spec_vis[b];
+        else
+            ui->spec_peak[b] = fmaxf(0.0f, ui->spec_peak[b] - dt * 0.55f);
+    }
 }
 
 /* Album och artister: låtlistan är sorterad efter albumartist, år och album, så ett album är en följd
@@ -1334,50 +1451,72 @@ static void music_range(const Ui *ui, int *lo, int *hi)
 }
 
 /* låter rad sel (0..rows-1) synas: target är översta raden, scroll glider dit */
-static void follow(int sel, int *target, float *scroll, float dt)
+static void follow_n(int sel, int *target, float *scroll, int vis_rows, float dt)
 {
     if (sel < *target)
         *target = sel;
-    if (sel > *target + MROWS - 1)
-        *target = sel - (MROWS - 1);
+    if (sel > *target + vis_rows - 1)
+        *target = sel - (vis_rows - 1);
+    if (*target < 0)
+        *target = 0;
     *scroll = approach(*scroll, *target, 14.0f, dt);
 }
 
 /* Musikfliken: ↑↓ väljer, ✕ spelar eller pausar, □ blanda, ← → föregående/nästa låt,
- * △ växlar låtar → album → artister (✕ väljer, ○ tillbaka ett steg). En artist visar sina album
- * efter år, ett album sina låtar efter spårnummer (#53). START öppnar och stänger helskärmsvyn
- * "Spelas nu" med stort omslag, där ✕ pausar låten som spelas och ○ stänger. */
+ * △ växlar Tracks → Playlists → Albums → Artists (✕ väljer, ○ tillbaka ett steg).
+ * START öppnar och stänger helskärmsvyn "Spelas nu" med snurrande vinyl & 16-bands spektrum. */
 static void update_music(Ui *ui, const UiInput *in, float dt)
 {
-    int n = music_count(), lo, hi, a0, a1;
-    music_range(ui, &lo, &hi);
+    int n = music_count(), np = music_playlist_count(), lo, hi, a0, a1;
+    if (ui->music_pl >= np)
+        ui->music_pl = -1;
+    if (ui->pl_sel >= np)
+        ui->pl_sel = np > 0 ? np - 1 : 0;
     if (ui->music_artist > s_nart) /* listan har lästs om */
         ui->music_artist = ui->music_album = 0;
     if (ui->music_album > s_nalb)
         ui->music_album = 0;
     if (ui->artist_sel > s_nart)
         ui->artist_sel = 0;
+
+    int in_pl = (ui->music_view == 0 && ui->music_pl >= 0);
+    const PlaylistInfo *pli = in_pl ? music_playlist_info(ui->music_pl) : NULL;
+    if (in_pl && pli) {
+        lo = 0;
+        hi = pli->count;
+    } else {
+        music_range(ui, &lo, &hi);
+    }
     artist_albums(ui->music_artist, &a0, &a1);
     if (ui->album_sel && (ui->album_sel <= a0 || ui->album_sel > a1))
         ui->album_sel = 0;
     if (ui->music_sel < lo || ui->music_sel >= hi)
         ui->music_sel = lo;
     int album_row = ui->album_sel ? ui->album_sel - a0 : 0; /* rad 0 = "Alla låtar" */
+
     UiInput vert = *in; /* ← → ska inte upprepas när de hålls in */
     vert.held &= ~(PSP_CTRL_LEFT | PSP_CTRL_RIGHT);
     vert.lx = 128;
     int move = ui->music_full ? 0 : step_input(ui, &vert, dt, 1) / 2;
-    if (move && ui->music_view == 2) {
+    if (move && ui->music_view == 3) {
         int next = step_wrap(ui, ui->artist_sel, move, s_nart + 1);
         if (next != ui->artist_sel) {
             ui->artist_sel = next;
             sound_play(SND_MOVE);
         }
-    } else if (move && ui->music_view) {
+    } else if (move && ui->music_view == 2) {
         int next = step_wrap(ui, album_row, move, a1 - a0 + 1);
         if (next != album_row) {
             ui->album_sel = next ? a0 + next : 0;
             sound_play(SND_MOVE);
+        }
+    } else if (move && ui->music_view == 1) {
+        if (np > 0) {
+            int next = step_wrap(ui, ui->pl_sel, move, np);
+            if (next != ui->pl_sel) {
+                ui->pl_sel = next;
+                sound_play(SND_MOVE);
+            }
         }
     } else if (move && hi > lo) {
         int next = lo + step_wrap(ui, ui->music_sel - lo, move, hi - lo);
@@ -1397,13 +1536,17 @@ static void update_music(Ui *ui, const UiInput *in, float dt)
     if (in->pressed & back_btn) {
         if (ui->music_full) {
             ui->music_full = 0;
-        } else if (ui->music_view == 1 && ui->music_artist) { /* en artists album → artistlistan */
-            ui->music_view = 2;
+        } else if (ui->music_view == 0 && ui->music_pl >= 0) {
+            ui->music_view = 1;
+            ui->pl_sel = ui->music_pl;
+            ui->music_pl = -1;
+        } else if (ui->music_view == 2 && ui->music_artist) { /* en artists album → artistlistan */
+            ui->music_view = 3;
             ui->artist_sel = ui->music_artist;
-        } else if (ui->music_view) { /* album- eller artistlistan → låtlistan */
+        } else if (ui->music_view) { /* playlists/albums/artists → låtlistan */
             ui->music_view = 0;
         } else if (ui->music_album || ui->music_artist) { /* ett album eller en artist → albumlistan */
-            ui->music_view = 1;
+            ui->music_view = 2;
             ui->album_sel = ui->music_album;
         } else { /* klassisk layout: Musik är en egen flik, inte ett kort i Media */
             switch_tab(ui, classic() ? ui->music_from : TAB_MEDIA);
@@ -1421,9 +1564,11 @@ static void update_music(Ui *ui, const UiInput *in, float dt)
         ui_toast(ui, msg);
         sound_play(SND_TOGGLE);
     } else if (in->pressed & PSP_CTRL_TRIANGLE) {
-        ui->music_view = (ui->music_view + 1) % 3;
-        ui->album_sel = ui->music_album;
-        ui->artist_sel = ui->music_artist;
+        ui->music_view = (ui->music_view + 1) % 4;
+        if (ui->music_view == 2)
+            ui->album_sel = ui->music_album;
+        else if (ui->music_view == 3)
+            ui->artist_sel = ui->music_artist;
         sound_play(SND_TOGGLE);
     }
     int playing = music_current() >= 0 && music_state() != MUSIC_STOPPED;
@@ -1473,29 +1618,51 @@ static void update_music(Ui *ui, const UiInput *in, float dt)
             music_toggle_pause();
         } else if (ui->music_full) {
             music_play(music_current() >= 0 ? music_current() : ui->music_sel);
-        } else if (ui->music_view == 2) { /* öppnar artistens album (0 = alla album) */
+        } else if (ui->music_view == 1) { /* open selected mood playlist */
+            if (np > 0 && ui->pl_sel >= 0 && ui->pl_sel < np) {
+                ui->music_pl = ui->pl_sel;
+                ui->music_album = ui->music_artist = 0;
+                ui->music_view = 0;
+                ui->music_sel = ui->music_target = 0;
+                ui->music_scroll = 0;
+                sound_play(SND_SELECT);
+            }
+        } else if (ui->music_view == 3) { /* öppnar artistens album (0 = alla album) */
+            ui->music_pl = -1;
             ui->music_artist = ui->artist_sel;
             ui->music_album = ui->album_sel = 0;
             ui->album_target = 0;
             ui->album_scroll = 0;
-            ui->music_view = 1;
+            ui->music_view = 2;
             sound_play(SND_SELECT);
-        } else if (ui->music_view) { /* öppnar albumet (0 = alla låtar) */
+        } else if (ui->music_view == 2) { /* öppnar albumet (0 = alla låtar) */
+            ui->music_pl = -1;
             ui->music_album = ui->album_sel;
             ui->music_view = 0;
             music_range(ui, &lo, &hi);
             ui->music_sel = ui->music_target = lo;
             ui->music_scroll = lo;
             sound_play(SND_SELECT);
-        } else if (playing && ui->music_sel == music_current())
+        } else if (in_pl) {
+            int gidx = music_playlist_track(ui->music_pl, ui->music_sel);
+            if (playing && gidx == music_current() && music_active_playlist() == ui->music_pl)
+                music_toggle_pause();
+            else if (gidx >= 0)
+                music_play_playlist(ui->music_pl, ui->music_sel);
+        } else if (playing && ui->music_sel == music_current()) {
             music_toggle_pause();
-        else
+        } else {
             music_play(ui->music_sel);
+        }
     }
-    follow(ui->music_sel, &ui->music_target, &ui->music_scroll, dt);
+    if (ui->music_view == 0 && !in_pl)
+        follow_n(ui->music_sel - lo, &ui->music_target, &ui->music_scroll, MUS_ROWS, dt);
+    else if (in_pl)
+        follow_n(ui->music_sel, &ui->music_target, &ui->music_scroll, MUS_ROWS, dt);
+    follow_n(ui->pl_sel, &ui->pl_target, &ui->pl_scroll, MUS_ROWS, dt);
     artist_albums(ui->music_artist, &a0, &a1); /* artisten kan just ha valts */
-    follow(ui->album_sel ? ui->album_sel - a0 : 0, &ui->album_target, &ui->album_scroll, dt);
-    follow(ui->artist_sel, &ui->artist_target, &ui->artist_scroll, dt);
+    follow_n(ui->album_sel ? ui->album_sel - a0 : 0, &ui->album_target, &ui->album_scroll, MUS_ROWS, dt);
+    follow_n(ui->artist_sel, &ui->artist_target, &ui->artist_scroll, MUS_ROWS, dt);
 }
 
 /* --- bildfliken (TAB_PICTURES) --- */
@@ -3969,18 +4136,222 @@ static void draw_shuffle(float cx, float cy, u32 c)
     gfx_fan(cx + 5.7f, cy + 5, dn, 3, c);
 }
 
-/* Album- och artistlistan i musikfliken. Album: först "Alla låtar", sedan ett album per rad
- * (namn, albumartist · år · antal låtar). Artister: först "Alla album", sedan en artist per rad
- * (namn, antal album). */
+/* --- Showstopper Music Player drawing (Mood Playlists + Vinyl + Live 16-Band Spectrum) --- */
+
+static void draw_music_backdrop(const Ui *ui)
+{
+    u32 tc = music_tint_col(ui, 1.0f);
+    int full = ui->music_full;
+    /* Deep atmospheric charcoal base */
+    gfx_rect(0, 0, SCREEN_W, SCREEN_H, RGBA(7, 10, 14, full ? 215 : 185));
+    /* Ambient color washes driven smoothly by album art or mood playlist */
+    gfx_blend_add(1);
+    if (full) {
+        gfx_glow(14, 42, 165, 165, 86, COLOR_ALPHA(tc, 46));
+        gfx_glow(295, 110, 165, 80, 74, COLOR_ALPHA(tc, 22));
+    } else {
+        gfx_glow(MUS_PANEL_X + 12, 46, 134, 150, 72, COLOR_ALPHA(tc, 30));
+        gfx_glow(10, 80, 220, 120, 80, COLOR_ALPHA(tc, 14));
+    }
+    gfx_blend_add(0);
+    gfx_gradient_v(0, 0, SCREEN_W, 56, RGBA(4, 6, 10, 110), RGBA(4, 6, 10, 0));
+    gfx_gradient_v(0, SCREEN_H - 44, SCREEN_W, 44, RGBA(4, 6, 10, 0), RGBA(4, 6, 10, 150));
+}
+
+static void draw_spectrum_bars(const Ui *ui, float x, float y, float w, float h, u32 accent, float a, int reflect)
+{
+    const int n = MUSIC_SPEC_BANDS;
+    const float gap = w > 180.0f ? 3.0f : 2.0f;
+    const float bw = (w - gap * (n - 1)) / (float)n;
+    u32 top_col = with_alpha(mix(accent, LIGHT, 0.45f), 0.96f * a);
+    u32 bot_col = with_alpha(accent, 0.55f * a);
+    u32 track_bg = RGBA(255, 255, 255, (int)(18 * a));
+    u32 peak_col = with_alpha(LIGHT, 0.88f * a);
+
+    for (int i = 0; i < n; i++) {
+        float bx = x + i * (bw + gap);
+        float v = clampf(ui->spec_vis[i], 0.0f, 1.0f);
+        float bh = fmaxf(2.0f, v * h);
+        /* Subtle idle baseline tick */
+        gfx_round_rect(bx, y + h - 2.0f, bw, 2.0f, 1.0f, track_bg);
+        /* Active glowing bar */
+        if (v > 0.02f) {
+            gfx_gradient_v(bx, y + h - bh, bw, bh, top_col, bot_col);
+            if (reflect) {
+                float rh = fminf(6.0f, bh * 0.24f);
+                gfx_gradient_v(bx, y + h + 1.5f, bw, rh, with_alpha(accent, 0.28f * a), RGBA(0, 0, 0, 0));
+            }
+        }
+        /* Peak hold cap */
+        float pk = clampf(ui->spec_peak[i], 0.0f, 1.0f);
+        if (pk > 0.05f) {
+            float py = y + h - fmaxf(3.0f, pk * h);
+            gfx_rect(bx, py - 1.5f, bw, 1.5f, peak_col);
+        }
+    }
+}
+
+static void draw_spinning_vinyl(float cx, float cy, float r, float angle, u32 label_col, float a)
+{
+    /* Soft drop shadow behind disc */
+    gfx_glow(cx - r, cy - r + 2, r * 2, r * 2, 10, RGBA(0, 0, 0, (int)(120 * a)));
+    /* Outer dark vinyl disc */
+    gfx_circle(cx, cy, r, RGBA(14, 15, 19, (int)(250 * a)));
+    /* Subtle outer rim specular edge */
+    float rim[48 * 2];
+    u32 rc[48];
+    for (int i = 0; i < 48; i++) {
+        float ang = (float)i / 48.0f * 6.2831853f;
+        rim[i * 2] = cx + cosf(ang) * (r - 0.5f);
+        rim[i * 2 + 1] = cy + sinf(ang) * (r - 0.5f);
+        rc[i] = RGBA(255, 255, 255, (int)((i % 24 < 12 ? 32 : 12) * a));
+    }
+    gfx_stroke(rim, rc, 48, 0.9f);
+
+    /* 3 subtle concentric micro-groove rings */
+    for (int g = 0; g < 3; g++) {
+        float gr = r * (0.50f + g * 0.14f);
+        float gp[36 * 2];
+        u32 gc[36];
+        for (int i = 0; i < 36; i++) {
+            float ang = (float)i / 36.0f * 6.2831853f;
+            gp[i * 2] = cx + cosf(ang) * gr;
+            gp[i * 2 + 1] = cy + sinf(ang) * gr;
+            gc[i] = RGBA(255, 255, 255, (int)(18 * a));
+        }
+        gfx_stroke(gp, gc, 36, 0.7f);
+    }
+
+    /* Rotating dual specular light wedges so spinning motion is unmistakably visible */
+    gfx_blend_add(1);
+    for (int side = 0; side < 2; side++) {
+        float base = angle + side * 3.1415926f;
+        float wedge[6 * 2];
+        for (int i = 0; i < 6; i++) {
+            float ang = base + (i - 2.5f) * 0.13f;
+            wedge[i * 2] = cx + cosf(ang) * (r - 2.0f);
+            wedge[i * 2 + 1] = cy + sinf(ang) * (r - 2.0f);
+        }
+        gfx_fan(cx, cy, wedge, 6, RGBA(255, 255, 255, (int)(26 * a)));
+    }
+    gfx_blend_add(0);
+
+    /* Center tinted record label + dark spindle ring + center hole */
+    float lr = r * 0.34f;
+    gfx_circle(cx, cy, lr, with_alpha(label_col, 0.95f * a));
+    gfx_circle(cx, cy, lr * 0.72f, RGBA(0, 0, 0, (int)(55 * a)));
+    gfx_circle(cx, cy, lr * 0.56f, with_alpha(mix(label_col, LIGHT, 0.25f), 0.95f * a));
+    /* Tiny rotating notch dot on label */
+    gfx_dot(cx + cosf(angle) * lr * 0.42f, cy + sinf(angle) * lr * 0.42f, 1.8f, RGBA(255, 255, 255, (int)(190 * a)), 0);
+    gfx_circle(cx, cy, 4.2f, RGBA(10, 12, 16, (int)(255 * a)));
+}
+
+static void draw_music_subtabs(const Ui *ui, float a, float slide, float lw)
+{
+    static const char *const labels[4] = { "Tracks", "Playlists", "Albums", "Artists" };
+    u32 tc = music_tint_col(ui, a);
+    float y = MUS_TAB_Y + slide;
+    float x = MARGIN - 4.0f;
+
+    /* When browsing inside a mood playlist, show a sleek breadcrumb header instead of tabs */
+    if (ui->music_view == 0 && ui->music_pl >= 0) {
+        const PlaylistInfo *pi = music_playlist_info(ui->music_pl);
+        if (pi) {
+            u32 mc = pi->color ? with_alpha(rgb_hex_to_abgr(pi->color), a) : tc;
+            gfx_blend_add(1);
+            gfx_glow(x + 2, y + 3, 10, 10, 5, COLOR_ALPHA(mc, (int)(105 * a)));
+            gfx_blend_add(0);
+            gfx_circle(x + 7, y + 8, 3.8f, mc);
+            char cnt[24], nm[64];
+            snprintf(cnt, sizeof(cnt), "%d tracks", pi->count);
+            float cw = text_width(0.45f, 0, cnt);
+            text_ellipsis(nm, sizeof(nm), pi->name, 0.58f, lw - cw - 20.0f);
+            text_draw(x + 17, y + 12.0f, 0.58f, 1, with_alpha(TEXT_MAIN, a), ALIGN_LEFT, nm);
+            text_draw(MARGIN + lw + 4.0f, y + 11.5f, 0.45f, 0, with_alpha(TEXT_DIM, a), ALIGN_RIGHT, cnt);
+            return;
+        }
+    }
+
+    for (int i = 0; i < 4; i++) {
+        int active = (ui->music_view == i);
+        float tw = text_width(0.48f, active, labels[i]);
+        float pw = tw + 14.0f;
+        if (active) {
+            gfx_round_rect(x, y, pw, 16.0f, 8.0f, COLOR_ALPHA(tc, (int)(52 * a)));
+            gfx_ring(x, y, pw, 16.0f, 8.0f, COLOR_ALPHA(tc, (int)(150 * a)));
+        }
+        text_draw(x + pw * 0.5f, y + 11.2f, 0.48f, active,
+                  active ? with_alpha(LIGHT, a) : with_alpha(TEXT_DIM, 0.85f * a),
+                  ALIGN_CENTER, labels[i]);
+        x += pw + 4.0f;
+    }
+}
+
+static void draw_frosted_row(float x, float y, float w, float h, int selected, u32 accent, float a)
+{
+    if (!selected)
+        return;
+    gfx_round_rect(x, y, w, h, 7.0f, RGBA(255, 255, 255, (int)(26 * a)));
+    gfx_ring(x, y, w, h, 7.0f, COLOR_ALPHA(accent, (int)(120 * a)));
+    gfx_round_rect(x + 3.0f, y + 5.0f, 2.8f, h - 10.0f, 1.4f, with_alpha(accent, a));
+}
+
+static void draw_playlist_rows(const Ui *ui, float a, float slide, float lw)
+{
+    int np = music_playlist_count();
+    if (np <= 0) {
+        text_draw(MARGIN + 2, MUS_LIST_Y + 34 + slide, 0.66f, 1, with_alpha(TEXT_MAIN, a), ALIGN_LEFT, "No playlists yet");
+        text_draw(MARGIN + 2, MUS_LIST_Y + 54 + slide, 0.48f, 0, with_alpha(TEXT_DIM, a), ALIGN_LEFT,
+                  "Add .m3u / .m3u8 files in");
+        text_draw(MARGIN + 2, MUS_LIST_Y + 69 + slide, 0.48f, 0, with_alpha(music_tint_col(ui, a), a), ALIGN_LEFT,
+                  "ms0:/MUSIC/Playlists");
+        return;
+    }
+    int apl = music_active_playlist();
+    int first = (int)floorf(ui->pl_scroll), last = first + MUS_ROWS;
+    for (int i = first < 0 ? 0 : first; i <= last && i < np; i++) {
+        const PlaylistInfo *pi = music_playlist_info(i);
+        if (!pi) continue;
+        float y = MUS_LIST_Y + (i - ui->pl_scroll) * MUS_ROW_H + slide;
+        u32 mc = pi->color ? rgb_hex_to_abgr(pi->color) : theme_accent_cur();
+        int selected = (i == ui->pl_sel);
+        draw_frosted_row(MARGIN - 4.0f, y, lw + 8.0f, MUS_ROW_H - 3.0f, selected, mc, a);
+
+        /* Glowing mood color orb */
+        gfx_blend_add(1);
+        gfx_glow(MARGIN + 5.0f, y + 8.5f, 8.0f, 8.0f, 5.0f, COLOR_ALPHA(mc, (int)((selected ? 110 : 55) * a)));
+        gfx_blend_add(0);
+        gfx_circle(MARGIN + 9.0f, y + 12.5f, 4.2f, with_alpha(mc, a));
+        if (i == apl && music_state() != MUSIC_STOPPED)
+            gfx_circle(MARGIN + 9.0f, y + 12.5f, 1.8f, with_alpha(LIGHT, a));
+
+        char cnt[16], nm[64], sub[88];
+        snprintf(cnt, sizeof(cnt), "%d", pi->count);
+        float cw = text_width(0.45f, 1, cnt);
+        text_ellipsis(nm, sizeof(nm), pi->name, 0.56f, lw - cw - 36.0f);
+        text_ellipsis(sub, sizeof(sub), pi->desc[0] ? pi->desc : "Mood playlist", 0.43f, lw - 32.0f);
+
+        text_draw(MARGIN + 22.0f, y + 12.0f, 0.56f, selected,
+                  with_alpha(selected ? LIGHT : TEXT_MAIN, a), ALIGN_LEFT, nm);
+        text_draw(MARGIN + 22.0f, y + 22.5f, 0.43f, 0,
+                  with_alpha(selected ? mix(TEXT_DIM, LIGHT, 0.35f) : TEXT_DIM, a), ALIGN_LEFT, sub);
+        /* Count badge on right */
+        text_draw(MARGIN + lw - 4.0f, y + 12.0f, 0.45f, 1,
+                  with_alpha(selected ? mc : TEXT_DIM, a), ALIGN_RIGHT, cnt);
+    }
+}
+
+/* Album- och artistlistan i musikfliken. Album: först "Alla låtar", sedan ett album per rad.
+ * Artister: först "Alla album", sedan en artist per rad. */
 static void draw_browse_rows(Ui *ui, float a, float slide, float lw)
 {
-    static RowCache cache[MROWS + 3];
+    static RowCache cache[MUS_ROWS + 3];
     static int cache_gen = -1, cache_n = -1, cache_view = -1, cache_artist = -1;
     static const char *cache_lang;
-    int artists = ui->music_view == 2, a0, a1;
+    int artists = (ui->music_view == 3), a0, a1;
     if (cache_gen != s_alb_gen || cache_n != s_alb_count || cache_lang != L(S_ALL_TRACKS) ||
         cache_view != ui->music_view || cache_artist != ui->music_artist) {
-        for (int i = 0; i < MROWS + 3; i++)
+        for (int i = 0; i < MUS_ROWS + 3; i++)
             cache[i].idx = -1;
         cache_gen = s_alb_gen;
         cache_n = s_alb_count;
@@ -3991,20 +4362,22 @@ static void draw_browse_rows(Ui *ui, float a, float slide, float lw)
     artist_albums(ui->music_artist, &a0, &a1);
     int rows = artists ? s_nart + 1 : a1 - a0 + 1;
     int sel = artists ? ui->artist_sel : ui->album_sel ? ui->album_sel - a0 : 0;
-    int cur = ui->music_artist; /* raden med noten i temats färg: det som låtlistan visar */
+    int cur = ui->music_artist;
     if (!artists)
         cur = !ui->music_album ? 0 : ui->music_album > a0 && ui->music_album <= a1 ? ui->music_album - a0 : -1;
     float scroll = artists ? ui->artist_scroll : ui->album_scroll;
-    int first = (int)floorf(scroll), last = first + MROWS;
+    u32 tc = music_tint_col(ui, 1.0f);
+    int first = (int)floorf(scroll), last = first + MUS_ROWS;
     for (int i = first < 0 ? 0 : first; i <= last && i < rows; i++) {
-        float y = MLIST_Y + (i - scroll) * MROW_H + slide;
-        RowCache *c = &cache[i % (MROWS + 3)];
+        float y = MUS_LIST_Y + (i - scroll) * MUS_ROW_H + slide;
+        RowCache *c = &cache[i % (MUS_ROWS + 3)];
         if (c->idx != i) {
             char sub[96];
             const char *title;
             if (artists) {
                 const Track *t = i ? music_track(s_alb_first[s_art_first[i - 1]]) : NULL;
-                snprintf(sub, sizeof(sub), "%d", i ? s_art_first[i] - s_art_first[i - 1] : s_nalb);
+                snprintf(sub, sizeof(sub), "%d album%s", i ? s_art_first[i] - s_art_first[i - 1] : s_nalb,
+                         (i ? s_art_first[i] - s_art_first[i - 1] : s_nalb) == 1 ? "" : "s");
                 title = !t ? L(S_ALL_ALBUMS) : t->album_artist[0] ? t->album_artist : L(S_UNKNOWN_ARTIST);
             } else {
                 int k = i ? a0 + i : 0;
@@ -4016,23 +4389,21 @@ static void draw_browse_rows(Ui *ui, float a, float slide, float lw)
                 else if (t)
                     snprintf(sub, sizeof(sub), "%s  ·  %d", who, cnt);
                 else
-                    snprintf(sub, sizeof(sub), "%d", cnt);
-                /* låtar direkt i MUSIC-mappen har inget album */
+                    snprintf(sub, sizeof(sub), "%d tracks", cnt);
                 title = !t ? L(S_ALL_TRACKS) : t->album[0] ? t->album : L(S_TAB_MUSIC);
             }
-            text_ellipsis(c->title, sizeof(c->title), title, 0.6f, lw - 30);
-            text_ellipsis(c->sub, sizeof(c->sub), sub, 0.46f, lw - 30);
+            text_ellipsis(c->title, sizeof(c->title), title, 0.56f, lw - 30);
+            text_ellipsis(c->sub, sizeof(c->sub), sub, 0.43f, lw - 30);
             c->idx = i;
         }
         int selected = i == sel;
-        if (selected)
-            gfx_round_rect(MARGIN - 6, y, lw + 12, MROW_H - 2, 7, with_alpha(SEL, 0.93f * a));
-        u32 main = selected ? with_alpha(DARK, a) : with_alpha(TEXT_MAIN, a);
-        u32 dim = selected ? with_alpha(SEL_DIM, a) : with_alpha(TEXT_DIM, a);
-        /* markerad rad: mörk not (temats färg kan vara ljus som markeringen) */
-        draw_note(MARGIN + 7, y + 12, 13, selected ? main : i == cur ? with_alpha(theme_accent_cur(), a) : dim);
-        text_draw(MARGIN + 20, y + 11.5f, 0.6f, 0, main, ALIGN_LEFT, c->title);
-        text_draw(MARGIN + 20, y + 22, 0.46f, 0, dim, ALIGN_LEFT, c->sub);
+        draw_frosted_row(MARGIN - 4.0f, y, lw + 8.0f, MUS_ROW_H - 3.0f, selected, tc, a);
+        draw_note(MARGIN + 9.0f, y + 12.5f, 12.0f,
+                  (selected || i == cur) ? with_alpha(tc, a) : with_alpha(TEXT_DIM, a));
+        text_draw(MARGIN + 22.0f, y + 12.0f, 0.56f, selected,
+                  with_alpha(selected ? LIGHT : TEXT_MAIN, a), ALIGN_LEFT, c->title);
+        text_draw(MARGIN + 22.0f, y + 22.5f, 0.43f, 0,
+                  with_alpha(selected ? mix(TEXT_DIM, LIGHT, 0.35f) : TEXT_DIM, a), ALIGN_LEFT, c->sub);
     }
 }
 
@@ -4070,58 +4441,93 @@ static void draw_cover_box(const Ui *ui, int cur, const Track *t, float ax, floa
         gfx_tex(tex, ax, ay, as, as, RGBA(255, 255, 255, (int)(255 * a * smooth(ui->cover_fade))));
 }
 
-/* Förloppet: linje, tider under den och spela/paus-knappen i mitten */
-static void draw_progress(const Ui *ui, float bxx, float bw, float by, float a, int state)
+/* Förloppet: glödande linje, playhead-prick, tider och spela/paus-knapp */
+static void draw_progress_tint(const Ui *ui, float bxx, float bw, float by, float a, int state, u32 accent)
 {
     int seek = ui->seeking || ui->seek_show > 0;
     float el = seek ? ui->seek_pos : music_elapsed(), du = music_duration();
-    gfx_round_rect(bxx, by, bw, 3, 1.5f, RGBA(255, 255, 255, (int)(50 * a)));
-    if (du > 0)
-        gfx_round_rect(bxx, by, fmaxf(3, bw * clampf(el / du, 0, 1)), 3, 1.5f, with_alpha(theme_accent_cur(), a));
-    if (du > 0 && ui->seeking) /* spolning: en knopp på målet */
-        gfx_circle(bxx + bw * clampf(el / du, 0, 1), by + 1.5f, 4.5f, with_alpha(LIGHT, a));
+    float pct = du > 0 ? clampf(el / du, 0, 1) : 0.0f;
+    gfx_round_rect(bxx, by, bw, 3.0f, 1.5f, RGBA(255, 255, 255, (int)(48 * a)));
+    if (du > 0 && pct > 0.0f) {
+        float fw = fmaxf(3.0f, bw * pct);
+        gfx_blend_add(1);
+        gfx_glow(bxx, by, fw, 3.0f, 3.0f, COLOR_ALPHA(accent, (int)(70 * a)));
+        gfx_blend_add(0);
+        gfx_round_rect(bxx, by, fw, 3.0f, 1.5f, with_alpha(accent, a));
+        gfx_circle(bxx + fw, by + 1.5f, ui->seeking ? 4.5f : 3.0f, with_alpha(LIGHT, a));
+    }
     char e[12], d[12];
     format_time(e, sizeof(e), el);
     format_time(d, sizeof(d), du);
-    /* knappen 5 px under linjen, tiderna i höjd med knappens mitt; blocket är 24 px högt */
-    float cy = by + 16;
-    text_draw(bxx, cy + 3, 0.45f, 0, with_alpha(TEXT_DIM, a), ALIGN_LEFT, e);
+    float cy = by + 15.0f;
+    text_draw(bxx, cy + 3.0f, 0.44f, 0, with_alpha(TEXT_DIM, a), ALIGN_LEFT, e);
     if (du > 0)
-        text_draw(bxx + bw, cy + 3, 0.45f, 0, with_alpha(TEXT_DIM, a), ALIGN_RIGHT, d);
-    float cx = bxx + bw / 2;
-    gfx_circle(cx, cy, 8, with_alpha(LIGHT, 0.95f * a));
+        text_draw(bxx + bw, cy + 3.0f, 0.44f, 0, with_alpha(TEXT_DIM, a), ALIGN_RIGHT, d);
+    float cx = bxx + bw * 0.5f;
+    gfx_blend_add(1);
+    gfx_glow(cx - 8, cy - 8, 16, 16, 4, COLOR_ALPHA(accent, (int)(55 * a)));
+    gfx_blend_add(0);
+    gfx_circle(cx, cy, 8.0f, with_alpha(LIGHT, 0.96f * a));
     if (ui->seeking)
         draw_seek_glyph(cx, cy, 5.5f, ui->seek_dir, with_alpha(DARK, a));
     else
-        draw_play_glyph(cx, cy, 6, state == MUSIC_PLAYING, with_alpha(DARK, a));
+        draw_play_glyph(cx, cy, 6.0f, state == MUSIC_PLAYING, with_alpha(DARK, a));
 }
 
-/* blanda och upprepa: i temats färg när de är på, svaga när de är av */
-static void draw_play_modes(float rx, float cy, float a)
+/* blanda och upprepa: i aktiv mood/album-färg när de är på, svaga när de är av */
+static void draw_play_modes_tint(float rx, float cy, float a, u32 accent)
 {
-    u32 dim = with_alpha(LIGHT, 0.3f * a), on = with_alpha(theme_accent_cur(), a);
+    u32 dim = with_alpha(LIGHT, 0.30f * a), on = with_alpha(accent, a);
     draw_shuffle(rx, cy, g_shuffle ? on : dim);
     draw_repeat(rx - 26, cy, g_repeat, g_repeat ? on : dim);
 }
 
-/* "Spelas nu" ovanför låten – krymper (och kortas) hellre än krockar med ikonerna till höger */
-static void draw_now_playing_label(float x, float y, float max_w, float a)
+/* Mood pill badge for active playlist, or clean "NOW PLAYING" eyebrow */
+static void draw_now_playing_badge(float x, float y, float max_w, float a, u32 accent)
 {
+    int apl = music_active_playlist();
+    const PlaylistInfo *pi = apl >= 0 ? music_playlist_info(apl) : NULL;
+    if (pi) {
+        u32 mc = pi->color ? rgb_hex_to_abgr(pi->color) : accent;
+        char lbl[64];
+        text_ellipsis(lbl, sizeof(lbl), pi->name, 0.44f, max_w - 20.0f);
+        float pw = text_width(0.44f, 1, lbl) + 18.0f;
+        gfx_round_rect(x, y - 9.5f, pw, 14.0f, 7.0f, COLOR_ALPHA(mc, (int)(48 * a)));
+        gfx_ring(x, y - 9.5f, pw, 14.0f, 7.0f, COLOR_ALPHA(mc, (int)(135 * a)));
+        gfx_circle(x + 7.0f, y - 2.5f, 2.5f, with_alpha(mc, a));
+        text_draw(x + 13.0f, y + 0.8f, 0.44f, 1, with_alpha(LIGHT, a), ALIGN_LEFT, lbl);
+        return;
+    }
     char s[64];
-    float size = text_fit(0.5f, 0.4f, 0, max_w, L(S_NOW_PLAYING));
+    float size = text_fit(0.48f, 0.38f, 0, max_w, L(S_NOW_PLAYING));
     text_ellipsis(s, sizeof(s), L(S_NOW_PLAYING), size, max_w);
     text_draw(x, y, size, 0, with_alpha(TEXT_DIM, a), ALIGN_LEFT, s);
 }
 
-/* Helskärmsvyn "Spelas nu" (START): stort omslag till vänster, titel, artist, album och förlopp till höger */
+/* Helskärmsvyn "Spelas nu" (START): snurrande vinyl + stort albumomslag + live 16-bands spektrum */
 static void draw_music_full(const Ui *ui, float a, float slide, int cur, int state)
 {
     const Track *t = cur >= 0 ? music_track(cur) : NULL;
-    float as = MROWS * MROW_H - 2, ay = MLIST_Y + slide;
-    draw_cover_box(ui, cur, t, MARGIN, ay, as, a);
-    float x = MARGIN + as + 20, w = SCREEN_W - MARGIN - x;
-    draw_now_playing_label(x, ay + 12, w - 45 - 8, a); /* upprepa-ikonens vänsterkant: x + w - 45 */
-    draw_play_modes(x + w - 10, ay + 8, a);
+    u32 tc = music_tint_col(ui, 1.0f);
+    float as = 128.0f, ax = 24.0f, ay = 60.0f + slide;
+
+    /* Spinning vinyl record peeking smoothly from behind the right edge of the sleeve */
+    float vx = ax + as * 0.56f + ui->vinyl_slide * 46.0f;
+    float vy = ay + as * 0.5f;
+    draw_spinning_vinyl(vx, vy, as * 0.47f, ui->vinyl_angle, tc, a);
+
+    /* Crisp album sleeve with subtle ambient halo & top gloss */
+    gfx_blend_add(1);
+    gfx_glow(ax - 2, ay - 2, as + 4, as + 4, 14, COLOR_ALPHA(tc, (int)(55 * a)));
+    gfx_blend_add(0);
+    draw_cover_box(ui, cur, t, ax, ay, as, a);
+    gfx_ring(ax, ay, as, as, as / 8.0f, RGBA(255, 255, 255, (int)(52 * a)));
+
+    /* Right metadata + full-width live spectrum stage */
+    float x = 222.0f, w = SCREEN_W - MARGIN - x;
+    draw_now_playing_badge(x, ay + 12.0f, w - 50.0f, a, tc);
+    draw_play_modes_tint(x + w - 10.0f, ay + 9.0f, a, tc);
+
     static char title[100], artist[72], album[96];
     static int tfor = -2, tgen = -1;
     static const char *tlang;
@@ -4134,15 +4540,19 @@ static void draw_music_full(const Ui *ui, float a, float slide, int cur, int sta
             snprintf(buf, sizeof(buf), "%s  ·  %d", t->album, t->year);
         else
             snprintf(buf, sizeof(buf), "%s", t ? t->album : "");
-        text_ellipsis(title, sizeof(title), t ? t->title : L(S_NOTHING_PLAYING), 0.8f, w);
-        text_ellipsis(artist, sizeof(artist), t ? (t->artist[0] ? t->artist : L(S_UNKNOWN_ARTIST)) : "", 0.6f, w);
-        text_ellipsis(album, sizeof(album), buf, 0.5f, w);
+        text_ellipsis(title, sizeof(title), t ? t->title : L(S_NOTHING_PLAYING), 0.80f, w);
+        text_ellipsis(artist, sizeof(artist), t ? (t->artist[0] ? t->artist : L(S_UNKNOWN_ARTIST)) : "", 0.58f, w);
+        text_ellipsis(album, sizeof(album), buf, 0.48f, w);
     }
-    text_draw(x, ay + 50, 0.8f, 0, with_alpha(TEXT_MAIN, a), ALIGN_LEFT, title);
-    text_draw(x, ay + 72, 0.6f, 0, with_alpha(TEXT_DIM, a), ALIGN_LEFT, artist);
-    text_draw(x, ay + 92, 0.5f, 0, with_alpha(TEXT_DIM, a), ALIGN_LEFT, album);
+    text_draw(x, ay + 40.0f, 0.80f, 1, with_alpha(TEXT_MAIN, a), ALIGN_LEFT, title);
+    text_draw(x, ay + 60.0f, 0.58f, 0, with_alpha(mix(TEXT_DIM, LIGHT, 0.35f), a), ALIGN_LEFT, artist);
+    text_draw(x, ay + 76.0f, 0.48f, 0, with_alpha(TEXT_DIM, 0.88f * a), ALIGN_LEFT, album);
+
+    /* Live 16-band audio spectrum visualizer with peak caps & mirror reflection */
+    draw_spectrum_bars(ui, x, ay + 90.0f, w, 34.0f, tc, a, 1);
+
     if (t)
-        draw_progress(ui, x, w, ay + as - 24, a, state); /* knappens underkant = omslagets */
+        draw_progress_tint(ui, x, w, ay + as + 8.0f, a, state, tc);
 }
 
 static void draw_music_hints(const Ui *ui, float a, int cur, int state);
@@ -4152,20 +4562,32 @@ static void draw_music(Ui *ui)
     float a = ui->intro * smooth(ui->tab_anim);
     float slide = (1 - smooth(ui->tab_anim)) * 10;
     int n = music_count(), cur = music_current(), state = music_state();
+    u32 tc = music_tint_col(ui, 1.0f);
     if (ui->music_full) {
         draw_music_full(ui, a, slide, cur, state);
         draw_music_hints(ui, a, cur, state);
         return;
     }
 
-    /* --- spelas nu --- */
-    float px = PANEL_X, pw = SCREEN_W - MARGIN - PANEL_X, py = MLIST_Y + slide, ph = MROWS * MROW_H - 2;
-    gfx_round_rect(px, py, pw, ph, 10, RGBA(255, 255, 255, (int)(16 * a)));
-    draw_now_playing_label(px + 12, py + 17, pw - 12 - 56 - 8, a); /* upprepa-ikonens vänsterkant: px + pw - 56 */
-    draw_play_modes(px + pw - 21, py + 13, a); /* blanda (□) och upprepa (△ i helskärmsvyn) uppe till höger */
+    /* --- Right frosted glass Now Playing card --- */
+    float px = MUS_PANEL_X, pw = SCREEN_W - MARGIN - MUS_PANEL_X;
+    float py = MUS_TAB_Y + slide, ph = (MUS_LIST_Y + MUS_ROWS * MUS_ROW_H - 3.0f) - MUS_TAB_Y;
+    gfx_round_rect(px, py, pw, ph, 12.0f, RGBA(18, 22, 28, (int)(172 * a)));
+    gfx_clip(px + 2.0f, py + 2.0f, pw - 4.0f, ph - 4.0f);
+    gfx_gradient_v(px, py, pw, ph * 0.45f, COLOR_ALPHA(tc, (int)(26 * a)), RGBA(0, 0, 0, 0));
+    gfx_clip_reset();
+    gfx_ring(px, py, pw, ph, 12.0f, RGBA(255, 255, 255, (int)(30 * a)));
+
+    draw_now_playing_badge(px + 10.0f, py + 15.0f, pw - 58.0f, a, tc);
+    draw_play_modes_tint(px + pw - 19.0f, py + 12.0f, a, tc);
+
     const Track *t = cur >= 0 ? music_track(cur) : NULL;
-    float as = 64, ay = py + 28;
-    draw_cover_box(ui, cur, t, px + (pw - as) / 2, ay, as, a);
+    float as = 68.0f, ay = py + 27.0f;
+    gfx_blend_add(1);
+    gfx_glow(px + (pw - as) * 0.5f - 1, ay - 1, as + 2, as + 2, 10, COLOR_ALPHA(tc, (int)(38 * a)));
+    gfx_blend_add(0);
+    draw_cover_box(ui, cur, t, px + (pw - as) * 0.5f, ay, as, a);
+    gfx_ring(px + (pw - as) * 0.5f, ay, as, as, as / 8.0f, RGBA(255, 255, 255, (int)(40 * a)));
 
     static char ptitle[100], partist[72];
     static int pfor = -2, pgen = -1;
@@ -4173,105 +4595,131 @@ static void draw_music(Ui *ui)
     if (pfor != cur || pgen != music_generation() || plang != L(S_UNKNOWN_ARTIST)) {
         pgen = music_generation();
         plang = L(S_UNKNOWN_ARTIST);
-        text_ellipsis(ptitle, sizeof(ptitle), t ? t->title : L(S_NOTHING_PLAYING), 0.6f, pw - 20);
-        text_ellipsis(partist, sizeof(partist), t ? (t->artist[0] ? t->artist : L(S_UNKNOWN_ARTIST)) : "", 0.5f, pw - 20);
+        text_ellipsis(ptitle, sizeof(ptitle), t ? t->title : L(S_NOTHING_PLAYING), 0.56f, pw - 18.0f);
+        text_ellipsis(partist, sizeof(partist), t ? (t->artist[0] ? t->artist : L(S_UNKNOWN_ARTIST)) : "", 0.45f, pw - 18.0f);
         pfor = cur;
     }
-    text_draw(px + pw / 2, ay + as + 20, 0.6f, 0, with_alpha(TEXT_MAIN, a), ALIGN_CENTER, ptitle);
-    text_draw(px + pw / 2, ay + as + 35, 0.5f, 0, with_alpha(TEXT_DIM, a), ALIGN_CENTER, partist);
+    text_draw(px + pw * 0.5f, ay + as + 15.0f, 0.56f, 1, with_alpha(TEXT_MAIN, a), ALIGN_CENTER, ptitle);
+    text_draw(px + pw * 0.5f, ay + as + 28.0f, 0.45f, 0, with_alpha(TEXT_DIM, a), ALIGN_CENTER, partist);
+
+    /* Compact 16-band live spectrum visualizer inside Now Playing card */
+    draw_spectrum_bars(ui, px + 12.0f, ay + as + 34.0f, pw - 24.0f, 18.0f, tc, a, 0);
+
     if (t)
-        draw_progress(ui, px + 12, pw - 24, py + ph - 36, a, state); /* 12 px marginal under knappen */
+        draw_progress_tint(ui, px + 12.0f, pw - 24.0f, py + ph - 32.0f, a, state, tc);
+
+    /* --- Left panel: sub-tabs + list --- */
+    float lw = MUS_PANEL_X - 12.0f - MARGIN;
+    draw_music_subtabs(ui, a, slide, lw);
 
     if (!n && music_scanning()) {
-        text_draw(MARGIN, 120, 0.9f, 0, with_alpha(TEXT_MAIN, a), ALIGN_LEFT, L(S_LOADING_MUSIC));
-        for (int i = 0; i < 3; i++) { /* tre punkter som pulserar i tur och ordning */
+        text_draw(MARGIN, 122, 0.85f, 0, with_alpha(TEXT_MAIN, a), ALIGN_LEFT, L(S_LOADING_MUSIC));
+        for (int i = 0; i < 3; i++) {
             float p = 0.5f + 0.5f * sinf(ui->time * 6.0f - i * 0.9f);
-            gfx_circle(MARGIN + 4 + i * 12, 140, 2 + p, COLOR_ALPHA(theme_accent_cur(), (int)((90 + 165 * p) * a)));
+            gfx_circle(MARGIN + 4 + i * 12, 142, 2 + p, COLOR_ALPHA(tc, (int)((90 + 165 * p) * a)));
         }
         return;
     }
     if (!n) {
-        text_draw(MARGIN, 120, 0.9f, 0, with_alpha(TEXT_MAIN, a), ALIGN_LEFT, L(S_NO_MUSIC));
-        text_draw(MARGIN, 142, 0.62f, 0, with_alpha(TEXT_DIM, a), ALIGN_LEFT, on_root(L(S_HINT_MUSIC)));
+        text_draw(MARGIN, 122, 0.85f, 0, with_alpha(TEXT_MAIN, a), ALIGN_LEFT, L(S_NO_MUSIC));
+        text_draw(MARGIN, 144, 0.58f, 0, with_alpha(TEXT_DIM, a), ALIGN_LEFT, on_root(L(S_HINT_MUSIC)));
         return;
     }
 
-    /* --- låtlistan --- */
-    static RowCache cache[MROWS + 3];
-    static int cache_gen = -1;
+    static RowCache cache[MUS_ROWS + 3];
+    static int cache_gen = -1, cache_pl = -2;
     static const char *cache_lang;
-    if (cache_gen != music_generation() || cache_lang != L(S_UNKNOWN_ARTIST)) { /* ny lista eller nytt språk */
-        for (int i = 0; i < MROWS + 3; i++)
+    int in_pl = (ui->music_view == 0 && ui->music_pl >= 0);
+    if (cache_gen != music_generation() || cache_pl != (in_pl ? ui->music_pl : -1) || cache_lang != L(S_UNKNOWN_ARTIST)) {
+        for (int i = 0; i < MUS_ROWS + 3; i++)
             cache[i].idx = -1;
         cache_gen = music_generation();
+        cache_pl = in_pl ? ui->music_pl : -1;
         cache_lang = L(S_UNKNOWN_ARTIST);
     }
-    float lw = PANEL_X - 14 - MARGIN;
-    gfx_clip(0, MLIST_Y - 2, PANEL_X - 6, MROWS * MROW_H + 2);
-    int lo, hi;
-    music_range(ui, &lo, &hi);
-    if (ui->music_view)
+
+    gfx_clip(0, MUS_LIST_Y - 2.0f, MUS_PANEL_X - 4.0f, MUS_ROWS * MUS_ROW_H + 2.0f);
+    if (ui->music_view == 1) {
+        draw_playlist_rows(ui, a, slide, lw);
+    } else if (ui->music_view >= 2) {
         draw_browse_rows(ui, a, slide, lw);
-    int first = (int)floorf(ui->music_scroll), last = first + MROWS;
-    for (int i = first; !ui->music_view && i <= last && i < hi; i++) {
-        if (i < lo)
-            continue;
-        float y = MLIST_Y + (i - ui->music_scroll) * MROW_H + slide;
-        RowCache *c = &cache[i % (MROWS + 3)];
-        const Track *tr = music_track(i);
-        if (!tr)
-            continue;
-        if (c->idx != i) {
-            text_ellipsis(c->title, sizeof(c->title), tr->title, 0.6f, lw - 30);
-            text_ellipsis(c->sub, sizeof(c->sub), tr->artist[0] ? tr->artist : L(S_UNKNOWN_ARTIST), 0.46f, lw - 30);
-            c->idx = i;
+    } else {
+        int lo = 0, hi = 0;
+        const PlaylistInfo *pli = in_pl ? music_playlist_info(ui->music_pl) : NULL;
+        if (in_pl && pli) {
+            lo = 0;
+            hi = pli->count;
+        } else {
+            music_range(ui, &lo, &hi);
         }
-        int selected = i == ui->music_sel;
-        if (selected)
-            gfx_round_rect(MARGIN - 6, y, lw + 12, MROW_H - 2, 7, with_alpha(SEL, 0.93f * a));
-        u32 main = selected ? with_alpha(DARK, a) : with_alpha(TEXT_MAIN, a);
-        u32 dim = selected ? with_alpha(SEL_DIM, a) : with_alpha(TEXT_DIM, a);
-        if (i == cur && state != MUSIC_STOPPED) {
-            /* små staplar som rör sig medan låten spelas */
-            for (int k = 0; k < 3; k++) {
-                float hgt = state == MUSIC_PLAYING ? 3 + 7 * (0.5f + 0.5f * sinf(ui->time * (7 + k * 2.3f) + k)) : 3;
-                gfx_rect(MARGIN + 2 + k * 4, y + 18 - hgt, 2.5f, hgt, main);
+        u32 row_acc = in_pl && pli && pli->color ? rgb_hex_to_abgr(pli->color) : tc;
+        float scroll_base = in_pl ? ui->music_scroll : (float)lo + ui->music_scroll;
+        int first = (int)floorf(scroll_base), last = first + MUS_ROWS;
+        for (int i = first; i <= last && i < hi; i++) {
+            if (i < lo)
+                continue;
+            float y = MUS_LIST_Y + (i - scroll_base) * MUS_ROW_H + slide;
+            int gidx = in_pl ? music_playlist_track(ui->music_pl, i) : i;
+            if (gidx < 0) continue;
+            const Track *tr = music_track(gidx);
+            if (!tr) continue;
+            RowCache *c = &cache[i % (MUS_ROWS + 3)];
+            if (c->idx != gidx) {
+                text_ellipsis(c->title, sizeof(c->title), tr->title, 0.56f, lw - 30.0f);
+                text_ellipsis(c->sub, sizeof(c->sub), tr->artist[0] ? tr->artist : L(S_UNKNOWN_ARTIST), 0.43f, lw - 30.0f);
+                c->idx = gidx;
             }
+            int selected = (i == ui->music_sel);
+            int is_playing_row = (gidx == cur && state != MUSIC_STOPPED &&
+                                  (!in_pl || music_active_playlist() == ui->music_pl));
+            draw_frosted_row(MARGIN - 4.0f, y, lw + 8.0f, MUS_ROW_H - 3.0f, selected, row_acc, a);
+            if (is_playing_row) {
+                /* Live 3-bar mini EQ driven by real bass/mid/high spectrum bins */
+                int bins[3] = { 1, 6, 12 };
+                for (int k = 0; k < 3; k++) {
+                    float hgt = state == MUSIC_PLAYING ? 3.0f + 9.0f * clampf(ui->spec_vis[bins[k]], 0.0f, 1.0f) : 3.0f;
+                    gfx_rect(MARGIN + 3.0f + k * 4.0f, y + 18.0f - hgt, 2.5f, hgt, with_alpha(row_acc, a));
+                }
+            }
+            text_draw(MARGIN + 20.0f, y + 12.0f, 0.56f, selected || is_playing_row,
+                      is_playing_row ? with_alpha(row_acc, a) : with_alpha(selected ? LIGHT : TEXT_MAIN, a),
+                      ALIGN_LEFT, c->title);
+            text_draw(MARGIN + 20.0f, y + 22.5f, 0.43f, 0,
+                      with_alpha(selected ? mix(TEXT_DIM, LIGHT, 0.35f) : TEXT_DIM, a), ALIGN_LEFT, c->sub);
         }
-        text_draw(MARGIN + 20, y + 11.5f, 0.6f, 0, main, ALIGN_LEFT, c->title);
-        text_draw(MARGIN + 20, y + 22, 0.46f, 0, dim, ALIGN_LEFT, c->sub);
     }
     gfx_clip_reset();
     draw_music_hints(ui, a, cur, state);
 }
 
-/* knapptips nere till vänster: ✕ Spela/Paus  □ Blanda  △ dit △ leder (Upprepa i helskärmsvyn)  ◀ ▶ Spår */
+/* knapptips nere till vänster: ✕ Play/Select  □ Shuffle  △ NextView/Repeat  START/◀▶ */
 static void draw_music_hints(const Ui *ui, float a, int cur, int state)
 {
-    float x = MARGIN, y = 246, limit = SCREEN_W - MARGIN - hints_width() - 35; /* 17 px före L R-pillret */
-    int pausable = ui->music_full ? state == MUSIC_PLAYING : ui->music_sel == cur && state == MUSIC_PLAYING;
+    u32 tc = music_tint_col(ui, 1.0f);
+    float x = MARGIN, y = 248.0f, limit = SCREEN_W - MARGIN - hints_width() - 35.0f;
+    int in_pl = (ui->music_view == 0 && ui->music_pl >= 0);
+    int sel_gidx = in_pl ? music_playlist_track(ui->music_pl, ui->music_sel) : ui->music_sel;
+    int pausable = ui->music_full ? state == MUSIC_PLAYING : (sel_gidx == cur && state == MUSIC_PLAYING);
     const char *play = L(ui->music_view && !ui->music_full ? S_SELECT : pausable ? S_PAUSE : S_PLAY);
-    static const StrId next_view[3] = { S_ALBUMS, S_ARTISTS, S_TRACKS }; /* dit △ leder */
-    const char *tri = L(ui->music_full ? S_REPEAT : next_view[ui->music_view % 3]);
-    /* långa översättningar (ryska): alla tips krymper lika mycket, ner till 0,46 – räcker det inte släpps
-     * ◀ ▶ Spår och sedan △ hellre än att de krockar med L R-tipsen */
-    float words = text_width(0.56f, 0, play) + text_width(0.56f, 0, L(S_SHUFFLE)) + text_width(0.56f, 0, tri) +
-                  text_width(0.56f, 0, L(S_TRACK));
-    float ts = 0.56f * clampf((limit - x - 3 * (17 + 12) - 20) / words, 0.46f / 0.56f, 1);
-    gfx_button(x + 6.5f, y, 6.5f, ui->confirm_circle ? BTN_CIRCLE : BTN_CROSS, with_alpha(LIGHT, 0.9f * a), with_alpha(DARK, a));
+    static const char *const next_view[4] = { "Playlists", "Albums", "Artists", "Tracks" };
+    const char *tri = ui->music_full ? L(S_REPEAT) : next_view[ui->music_view & 3];
+    float words = text_width(0.54f, 0, play) + text_width(0.54f, 0, L(S_SHUFFLE)) + text_width(0.54f, 0, tri) +
+                  text_width(0.54f, 0, L(S_TRACK));
+    float ts = 0.54f * clampf((limit - x - 3 * (17 + 12) - 20) / words, 0.44f / 0.54f, 1.0f);
+    gfx_button(x + 6.5f, y, 6.2f, ui->confirm_circle ? BTN_CIRCLE : BTN_CROSS, with_alpha(LIGHT, 0.9f * a), with_alpha(DARK, a));
     x += 17;
     text_draw(x, y + 4.5f, ts, 0, with_alpha(TEXT_MAIN, a), ALIGN_LEFT, play);
     x += text_width(ts, 0, play) + 12;
-    gfx_button(x + 6.5f, y, 6.5f, BTN_SQUARE, with_alpha(LIGHT, 0.9f * a), with_alpha(DARK, a));
+    gfx_button(x + 6.5f, y, 6.2f, BTN_SQUARE, with_alpha(LIGHT, 0.9f * a), with_alpha(DARK, a));
     x += 17;
-    text_draw(x, y + 4.5f, ts, 0, g_shuffle ? with_alpha(theme_accent_cur(), a) : with_alpha(TEXT_MAIN, a),
+    text_draw(x, y + 4.5f, ts, 0, g_shuffle ? with_alpha(tc, a) : with_alpha(TEXT_MAIN, a),
               ALIGN_LEFT, L(S_SHUFFLE));
     x += text_width(ts, 0, L(S_SHUFFLE)) + 12;
     if (x + 17 + text_width(ts, 0, tri) > limit)
         return;
-    gfx_button(x + 6.5f, y, 6.5f, BTN_TRIANGLE, with_alpha(LIGHT, 0.9f * a), with_alpha(DARK, a));
+    gfx_button(x + 6.5f, y, 6.2f, BTN_TRIANGLE, with_alpha(LIGHT, 0.9f * a), with_alpha(DARK, a));
     x += 17;
-    text_draw(x, y + 4.5f, ts, 0, ui->music_full && g_repeat ? with_alpha(theme_accent_cur(), a) : with_alpha(TEXT_MAIN, a),
+    text_draw(x, y + 4.5f, ts, 0, ui->music_full && g_repeat ? with_alpha(tc, a) : with_alpha(TEXT_MAIN, a),
               ALIGN_LEFT, tri);
     x += text_width(ts, 0, tri) + 12;
     if (x + 20 + text_width(0.4f, 0, L(S_TRACK)) > limit)
@@ -4963,7 +5411,9 @@ void ui_draw(Ui *ui)
      * Före toppraden, så att den är lika ljus i alla flikar. */
     if (ui->tab == TAB_LIBRARY && view(ui)->count)
         gfx_rect(0, 0, SCREEN_W, SCREEN_H, RGBA(9, 7, 6, 165));
-    else if (ui->tab == TAB_MUSIC || ui->tab == TAB_PICTURES || ui->tab == TAB_VIDEO || ui->tab == TAB_SEARCH)
+    else if (ui->tab == TAB_MUSIC)
+        draw_music_backdrop(ui);
+    else if (ui->tab == TAB_PICTURES || ui->tab == TAB_VIDEO || ui->tab == TAB_SEARCH)
         gfx_rect(0, 0, SCREEN_W, SCREEN_H, RGBA(9, 7, 6, 150));
     draw_top_bar(ui);
     if (ui->tab == TAB_MEDIA) {

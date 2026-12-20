@@ -58,7 +58,11 @@ typedef struct {
     int music_sel;
     float music_scroll;
     int music_target;
-    int music_view;      /* 0 = låtlista, 1 = albumlista, 2 = artistlista (△ växlar i den ordningen) */
+    int music_view;      /* 0 = Tracks, 1 = Playlists, 2 = Albums, 3 = Artists (△ cycles) */
+    int music_pl;        /* -1 = library, >= 0 = browsing inside mood playlist */
+    int pl_sel;          /* selected playlist row */
+    float pl_scroll;
+    int pl_target;
     int music_album;     /* 0 = alla låtar, >0 = valt album */
     int music_artist;    /* 0 = alla, >0 = vald artist: albumlistan och "Alla låtar" gäller bara den */
     int album_sel;       /* album som i music_album */
@@ -71,6 +75,15 @@ typedef struct {
     int seeking;         /* hållen länge nog: spolar i stället för att byta låt */
     float seek_held, seek_pos;
     float seek_show;     /* visa målet en stund efter att knappen släppts */
+
+    /* ambient mood / album-art tint + spinning vinyl + live 16-band spectrum */
+    float music_tint[3];
+    u32 cover_col;
+    int cover_col_for;
+    float vinyl_angle;
+    float vinyl_slide;
+    float spec_vis[16];
+    float spec_peak[16];
 
     /* omslag till låten som spelas */
     Texture *cover;
