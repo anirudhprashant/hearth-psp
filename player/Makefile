@@ -5,7 +5,7 @@ OBJS = player.o mp4_imports.o
 CFLAGS = -O2 -G0 -Wall -Wno-unused-parameter -Wno-stringop-truncation -Wno-format-truncation
 ASFLAGS = $(CFLAGS)
 
-LIBS = -lintrafont -lm -lpspgu -lpsprtc -lpsppower -lpsputility -lpspaudio
+LIBS = -lintrafont -lm -lpspgu -lpsppower -lpspaudio -lpspsystemctrl_user -lpspkubridge
 
 BUILD_PRX = 1
 PSP_FW_VERSION = 660

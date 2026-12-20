@@ -15,6 +15,9 @@
 #include <psputility.h>
 #include <psputility_modules.h>
 #include <pspmpeg.h>
+#include <kubridge.h>
+#include <systemctrl.h>
+#include <systemctrl_se.h>
 #include <intraFont.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -85,6 +88,9 @@ void *sceMpegAvcResourceGetAvcEsBuf(void);
 /* --- Global state & exit callback --- */
 
 static volatile int g_running = 1;
+static volatile int g_suspending = 0;
+static volatile int g_resumed = 0;
+static int g_cpu_fast = 1;
 static char g_data_dir[24] = "ms0:/PSP5";
 static char g_movie_path[256];
 static const char *g_movie_name = "";
@@ -171,6 +177,7 @@ static int g_ntcmds = 0;
 static int g_tidx = 0;
 static int g_twait = 0;
 static int g_tactive = 0;
+static int g_tscreenoff_s = 0;
 
 static void tload_script(void)
 {
@@ -219,6 +226,8 @@ static void tload_script(void)
                 c->type = 2;
                 snprintf(c->name, sizeof(c->name), "%s", line + 5);
                 g_ntcmds++;
+            } else if (strncmp(line, "screenoff ", 10) == 0) {
+                g_tscreenoff_s = atoi(line + 10);
             } else if (strcmp(line, "quit") == 0) {
                 c->type = 3;
                 g_ntcmds++;
@@ -276,14 +285,85 @@ static void *alloc_high(int size)
     return (void *)(((u32)sceKernelGetBlockHeadAddr(id) + 63) & ~63);
 }
 
-static void free_all_high(void)
+/* --- ARK hardware display off/on + CPU clock helpers --- */
+
+#define NID_DISP_ENABLE    0x432D133F /* sceDisplayEnable */
+#define NID_DISP_DISABLE   0x681EE6A7 /* sceDisplayDisable */
+#define NID_DISP_SET_LIGHT 0x9E3C6DC6 /* sceDisplaySetBrightness(level, 0) */
+#define NID_DISP_GET_LIGHT 0x31C4BAA8 /* sceDisplayGetBrightness(&level, &unk) */
+
+static void *g_disp_on, *g_disp_off, *g_light_set, *g_light_get;
+static int g_saved_light = -1;
+
+static int kcall(void *f, u32 a1, u32 a2)
 {
-    for (int i = g_nhigh - 1; i >= 0; i--)
-        sceKernelFreePartitionMemory(g_high_ids[i]);
-    g_nhigh = 0;
+    KernelCallArg a;
+    memset(&a, 0, sizeof(a));
+    a.arg1 = a1;
+    a.arg2 = a2;
+    return kuKernelCall(f, &a) < 0 ? -1 : (int)a.ret1;
 }
 
-/* --- Exit callback --- */
+static void player_display_init(void)
+{
+    if (!(sctrlSEGetVersion() > 0 || sctrlHENGetVersion() > 0))
+        return;
+    g_disp_on   = (void *)sctrlHENFindFunction("sceDisplay_Service", "sceDisplay_driver", NID_DISP_ENABLE);
+    g_disp_off  = (void *)sctrlHENFindFunction("sceDisplay_Service", "sceDisplay_driver", NID_DISP_DISABLE);
+    g_light_set = (void *)sctrlHENFindFunction("sceDisplay_Service", "sceDisplay_driver", NID_DISP_SET_LIGHT);
+    g_light_get = (void *)sctrlHENFindFunction("sceDisplay_Service", "sceDisplay_driver", NID_DISP_GET_LIGHT);
+}
+
+static int player_display(int on)
+{
+    if (!g_disp_on || !g_disp_off)
+        return 0;
+    if (on) {
+        if (g_light_set && g_saved_light >= 0)
+            kcall(g_light_set, (u32)g_saved_light, 0);
+        kcall(g_disp_on, 0, 0);
+    } else {
+        int level = -1, unk = 0;
+        if (g_light_get && kcall(g_light_get, (u32)&level, (u32)&unk) >= 0 && level >= 0)
+            g_saved_light = level;
+        if (g_light_set && g_saved_light >= 0)
+            kcall(g_light_set, 0, 0);
+        kcall(g_disp_off, 0, 0);
+    }
+    return 1;
+}
+
+static void set_cpu_fast(int fast)
+{
+    if (fast && !g_cpu_fast) {
+        scePowerSetClockFrequency(333, 333, 166);
+        g_cpu_fast = 1;
+    } else if (!fast && g_cpu_fast) {
+        scePowerSetClockFrequency(66, 66, 33);
+        g_cpu_fast = 0;
+    }
+}
+
+static int load_screenoff_sec(void)
+{
+    static const int MAP[5] = { 60, 60, 180, 300, 600 };
+    char p[64], buf[640] = "";
+    snprintf(p, sizeof(p), "%s/psp5.cfg", g_data_dir);
+    SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
+    if (fd < 0)
+        return 60;
+    int n = sceIoRead(fd, buf, sizeof(buf) - 1);
+    sceIoClose(fd);
+    if (n <= 0)
+        return 60;
+    buf[n] = 0;
+    const char *s = strstr(buf, "screenoff=");
+    if (s && s[10] >= '0' && s[10] <= '4')
+        return MAP[s[10] - '0'];
+    return 60;
+}
+
+/* --- Exit & power callbacks --- */
 
 static int exit_cb(int arg1, int arg2, void *common)
 {
@@ -291,11 +371,33 @@ static int exit_cb(int arg1, int arg2, void *common)
     return 0;
 }
 
+static int power_cb(int unknown, int flags, void *common)
+{
+    if (flags & PSP_POWER_CB_SUSPENDING) {
+        g_suspending = 1;
+        g_audioPaused = 1;
+    } else if (flags & PSP_POWER_CB_RESUME_COMPLETE) {
+        g_resumed = 1;
+        g_suspending = 0;
+    } else if (flags & PSP_POWER_CB_RESUMING) {
+        g_suspending = 1;
+    }
+    return 0;
+}
+
 static int cb_thread(SceSize args, void *argp)
 {
     int cbid = sceKernelCreateCallback("ExitCb", exit_cb, NULL);
     sceKernelRegisterExitCallback(cbid);
-    sceKernelSleepThreadCB();
+    int pcb = sceKernelCreateCallback("PowerCb", power_cb, NULL);
+    scePowerRegisterCallback(-1, pcb);
+    while (g_running)
+        sceKernelDelayThreadCB(200000);
+    /* Give main thread ~1.2s to save resume & exit cleanly; if ever wedged,
+     * force exit so HOME->Quit never hangs on "Please wait...". */
+    for (int i = 0; i < 12; i++)
+        sceKernelDelayThread(100000);
+    sceKernelExitGame();
     return 0;
 }
 
@@ -555,6 +657,22 @@ static void fs_close(FileStream *fs)
     fs->buf = NULL;
 }
 
+static int fs_reopen(FileStream *fs, const char *path)
+{
+    if (fs->fd >= 0) {
+        sceIoClose(fs->fd);
+        fs->fd = -1;
+    }
+    fs->fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+    if (fs->fd < 0)
+        return -1;
+    if (fs->pos > 0)
+        sceIoLseek(fs->fd, fs->pos, PSP_SEEK_SET);
+    fs->buf_len = 0;
+    fs->buf_pos = 0;
+    return 0;
+}
+
 static SceOff cb_tell(void *param)
 {
     FileStream *fs = (FileStream *)param;
@@ -582,21 +700,37 @@ static int cb_read(void *param, void *out, int size)
         size = (int)(fs->size - fs->pos);
 
     if (!fs->buf || size > STREAM_BUF_SZ) {
-        if (sceIoLseek(fs->fd, fs->pos, PSP_SEEK_SET) < 0)
-            return 0;
-        int got = sceIoRead(fs->fd, out, size);
-        if (got > 0)
-            fs->pos += got;
-        return got > 0 ? got : 0;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (sceIoLseek(fs->fd, fs->pos, PSP_SEEK_SET) >= 0) {
+                int got = sceIoRead(fs->fd, out, size);
+                if (got >= 0) {
+                    fs->pos += got;
+                    return got;
+                }
+            }
+            if (attempt == 0 && fs_reopen(fs, g_movie_path) == 0)
+                continue;
+            break;
+        }
+        return 0;
     }
 
     int total = 0;
     u8 *dst = (u8 *)out;
     while (total < size) {
         if (fs->pos < fs->buf_pos || fs->pos >= fs->buf_pos + fs->buf_len) {
-            if (sceIoLseek(fs->fd, fs->pos, PSP_SEEK_SET) < 0)
+            int got = -1;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (sceIoLseek(fs->fd, fs->pos, PSP_SEEK_SET) >= 0) {
+                    got = sceIoRead(fs->fd, fs->buf, STREAM_BUF_SZ);
+                    if (got >= 0)
+                        break;
+                }
+                if (attempt == 0 && fs_reopen(fs, g_movie_path) == 0)
+                    continue;
+                got = -1;
                 break;
-            int got = sceIoRead(fs->fd, fs->buf, STREAM_BUF_SZ);
+            }
             if (got <= 0)
                 break;
             fs->buf_pos = fs->pos;
@@ -945,13 +1079,20 @@ static int sound_thread(SceSize args, void *argp)
             sceKernelDelayThread(2000);
             continue;
         }
-        if (ok && !g_audioPaused && g_audioPlayed < g_audioDecoded) {
+        if (ok && !g_audioPaused && !g_suspending && g_audioPlayed < g_audioDecoded) {
             void *buf = g_audioBufs[g_audioPlayed % AUDIO_BUFS];
-            sceAudioSRCOutputBlocking(0x8000, buf);
+            if (sceAudioSRCOutputBlocking(0x8000, buf) < 0) {
+                /* Audio channel can be invalidated after hardware sleep/resume. */
+                sceAudioSRCChRelease();
+                if (sceAudioSRCChReserve(AUDIO_SAMPLES, g_sampleRate, 2) >= 0)
+                    sceAudioSRCOutputBlocking(0x8000, buf);
+                else
+                    ok = 0;
+            }
             g_audioTickUs = sceKernelGetSystemTimeWide();
             g_audioPlayed++;
         } else {
-            sceKernelDelayThread(2000);
+            sceKernelDelayThread(10000);
         }
     }
 
@@ -1095,8 +1236,10 @@ static int read_play_path(void)
 int main(int argc, char *argv[])
 {
     setup_callbacks();
+    player_display_init();
     if (scePowerGetCpuClockFrequency() < 333)
         scePowerSetClockFrequency(333, 333, 166);
+    g_cpu_fast = 1;
     sceCtrlSetSamplingCycle(0);
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
 
@@ -1116,6 +1259,7 @@ int main(int argc, char *argv[])
     int has_audio = 0;
     SceUID sound_th = -1;
     int save_sec = 0;
+    int screenOff = 0;
 
     /* 1. Pre-scan MP4 metadata (dimensions, max sample sizes, keyframe table) */
     static Mp4Scan sc;
@@ -1296,6 +1440,13 @@ int main(int argc, char *argv[])
     u32 framePts90k = basePts90k;
     int stopped = 0, flushLeft = 0, flushIdx = 0;
     int paused = 0;
+    int needRedraw = 1;
+    u64 pauseIdleUs = 0;
+    int screenOffSec = load_screenoff_sec();
+#ifdef PLAYER_TEST
+    if (g_tscreenoff_s > 0)
+        screenOffSec = g_tscreenoff_s;
+#endif
     int aacFirst = 1;
     int lastTickS = -1;
     u64 wallBaseUs = sceKernelGetSystemTimeWide() - ((s64)basePts90k * 1000000LL / 90000LL);
@@ -1307,8 +1458,38 @@ int main(int argc, char *argv[])
 #endif
 
     while (g_running) {
+        if (g_suspending) {
+            sceKernelDelayThread(50000);
+            continue;
+        }
+        if (g_resumed) {
+            g_resumed = 0;
+            if (screenOff == 1)
+                player_display(1);
+            screenOff = 0;
+            paused = 1;
+            g_audioPaused = 1;
+            g_audioTickUs = 0;
+            hudUntil = ~0ULL;
+            needRedraw = 1;
+            pauseIdleUs = sceKernelGetSystemTimeWide();
+            old = ~0u;
+            /* Wait up to 3.0s for Memory Stick remount before reopening handles. */
+            SceIoStat st;
+            for (int i = 0; i < 30 && g_running; i++) {
+                if (sceIoGetstat(g_movie_path, &st) >= 0)
+                    break;
+                sceKernelDelayThread(100000);
+            }
+            fs_reopen(&g_fs_container, g_movie_path);
+            fs_reopen(&g_fs_video, g_movie_path);
+            fs_reopen(&g_fs_audio, g_movie_path);
+            sceGuDisplay(GU_TRUE);
+            continue;
+        }
+
         u64 now = sceKernelGetSystemTimeWide();
-        if ((int)(now / 1000000ULL) != lastTickS) {
+        if (!paused && (int)(now / 1000000ULL) != lastTickS) {
             lastTickS = (int)(now / 1000000ULL);
             scePowerTick(PSP_POWER_TICK_ALL);
         }
@@ -1331,10 +1512,36 @@ int main(int argc, char *argv[])
             }
         }
         if ((++loopCnt % 60) == 0) {
-            tlog("STAT loop=%d sec=%u pts=%u aus=%u audDel=%u audDec=%d audPlay=%d paused=%d hasFrame=%d pend=%d",
-                 loopCnt, framePts90k / 90000U, framePts90k, ausDelivered, audDelivered, g_audioDecoded, g_audioPlayed, paused, hasFrame, framePending);
+            tlog("STAT loop=%d sec=%u pts=%u aus=%u audDel=%u audDec=%d audPlay=%d paused=%d screenOff=%d hasFrame=%d pend=%d",
+                 loopCnt, framePts90k / 90000U, framePts90k, ausDelivered, audDelivered, g_audioDecoded, g_audioPlayed, paused, screenOff, hasFrame, framePending);
         }
 #endif
+
+        if (screenOff != 0) {
+            int stickMoved = (pad.Lx < 60 || pad.Lx > 196 || pad.Ly < 60 || pad.Ly > 196);
+            u32 nonHold = pressed & ~PSP_CTRL_HOLD;
+            if (nonHold || stickMoved) {
+                if (screenOff == 1)
+                    player_display(1);
+                screenOff = 0;
+                pauseIdleUs = now;
+                hudUntil = ~0ULL;
+                needRedraw = 1;
+#ifdef PLAYER_TEST
+                tlog("SCREEN_WAKE paused=%d", paused);
+#endif
+                continue;
+            }
+#ifdef PLAYER_TEST
+            if (tshotName[0]) {
+                tlog("SHOT %s sec=%u pts=%u screenOff=%d paused=%d",
+                     tshotName, framePts90k / 90000U, framePts90k, screenOff, paused);
+                tshot(tshotName);
+            }
+#endif
+            sceKernelDelayThread(50000);
+            continue;
+        }
 
         int seekDelta = 0;
         if (pressed & (PSP_CTRL_CIRCLE | PSP_CTRL_SELECT)) {
@@ -1347,9 +1554,16 @@ int main(int argc, char *argv[])
             paused = !paused;
             g_audioPaused = paused;
             g_audioTickUs = 0;
-            if (!paused) {
+            if (paused) {
+                save_sec = (int)(framePts90k / 90000U);
+                save_resume_sec(g_movie_name, save_sec);
+                pauseIdleUs = now;
+                needRedraw = 1;
+            } else {
+                set_cpu_fast(1);
                 wallBaseUs = now - ((s64)framePts90k * 1000000LL / 90000LL);
                 seekPreview = 0;
+                needRedraw = 1;
             }
             hudUntil = paused ? ~0ULL : now + 2600000ULL;
 #ifdef PLAYER_TEST
@@ -1368,9 +1582,14 @@ int main(int argc, char *argv[])
                 hudUntil = 0;
             else
                 hudUntil = paused ? ~0ULL : now + 3500000ULL;
+            if (paused) {
+                pauseIdleUs = now;
+                needRedraw = 1;
+            }
         }
 
         if (seekDelta != 0) {
+            set_cpu_fast(1);
             s64 curSec = (s64)framePts90k / 90000LL;
             s64 tgtSec = curSec + seekDelta;
             if (tgtSec < 0) tgtSec = 0;
@@ -1407,6 +1626,10 @@ int main(int argc, char *argv[])
             wallBaseUs = now - ((s64)basePts90k * 1000000LL / 90000LL);
             save_sec = (int)(basePts90k / 90000U);
             hudUntil = paused ? ~0ULL : now + 2600000ULL;
+            if (paused) {
+                pauseIdleUs = now;
+                needRedraw = 1;
+            }
 #ifdef PLAYER_TEST
             tlog("SEEK delta=%d curSec=%lld tgtSec=%lld curSample=%u kf=%u newSec=%u paused=%d",
                  seekDelta, (long long)curSec, (long long)tgtSec, curSample, kf, basePts90k / 90000U, paused);
@@ -1531,32 +1754,77 @@ int main(int argc, char *argv[])
             save_sec = (int)(framePts90k / 90000U);
         }
 
-        /* Draw current front buffer + HUD */
-        float hudAlpha = (paused || now < hudUntil) ? 1.0f : 0.0f;
-        sceGuStart(GU_DIRECT, g_list);
-        sceGuDrawBufferList(GU_PSM_8888, (void *)(g_draw_buf ? FB_SIZE : 0), BUF_W);
-        if (!hasFrame || sc.width != SCREEN_W || sc.height != SCREEN_H) {
-            sceGuClearColor(RGBA(0, 0, 0, 255));
-            sceGuClear(GU_COLOR_BUFFER_BIT);
-        }
-        if (hasFrame)
-            blit_video_frame(g_frameBuf[front], sc.width, sc.height);
-        draw_hud(g_movie_name, (s64)(framePts90k / 90000U), durSec, paused, hudAlpha);
-        sceGuFinish();
-        sceGuSync(0, 0);
+        /* Draw current front buffer + HUD (idle while paused to save battery & stay suspend-safe) */
+        if (paused && !seekPreview) {
+            if (needRedraw) {
+                float hudAlpha = (now < hudUntil) ? 1.0f : 0.0f;
+                sceGuStart(GU_DIRECT, g_list);
+                sceGuDrawBufferList(GU_PSM_8888, (void *)(g_draw_buf ? FB_SIZE : 0), BUF_W);
+                if (!hasFrame || sc.width != SCREEN_W || sc.height != SCREEN_H) {
+                    sceGuClearColor(RGBA(0, 0, 0, 255));
+                    sceGuClear(GU_COLOR_BUFFER_BIT);
+                }
+                if (hasFrame)
+                    blit_video_frame(g_frameBuf[front], sc.width, sc.height);
+                draw_hud(g_movie_name, (s64)(framePts90k / 90000U), durSec, paused, hudAlpha);
+                sceGuFinish();
+                sceGuSync(0, 0);
+                sceDisplaySetFrameBuf((void *)(0x04000000 + (g_draw_buf ? FB_SIZE : 0)), BUF_W,
+                                      PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_NEXTFRAME);
+                sceDisplayWaitVblankStart();
+                g_draw_buf ^= 1;
+                needRedraw = 0;
+                set_cpu_fast(0);
+            } else {
+                if (screenOffSec > 0 && (now - pauseIdleUs) >= (u64)screenOffSec * 1000000ULL) {
+                    if (player_display(0)) {
+                        screenOff = 1;
+                    } else {
+                        sceGuStart(GU_DIRECT, g_list);
+                        sceGuDrawBufferList(GU_PSM_8888, (void *)(g_draw_buf ? FB_SIZE : 0), BUF_W);
+                        sceGuClearColor(RGBA(0, 0, 0, 255));
+                        sceGuClear(GU_COLOR_BUFFER_BIT);
+                        sceGuFinish();
+                        sceGuSync(0, 0);
+                        sceDisplaySetFrameBuf((void *)(0x04000000 + (g_draw_buf ? FB_SIZE : 0)), BUF_W,
+                                              PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_NEXTFRAME);
+                        sceDisplayWaitVblankStart();
+                        g_draw_buf ^= 1;
+                        screenOff = 2;
+                    }
+#ifdef PLAYER_TEST
+                    tlog("SCREEN_OFF mode=%d", screenOff);
+#endif
+                }
+                sceKernelDelayThread(33000);
+            }
+        } else {
+            float hudAlpha = (paused || now < hudUntil) ? 1.0f : 0.0f;
+            sceGuStart(GU_DIRECT, g_list);
+            sceGuDrawBufferList(GU_PSM_8888, (void *)(g_draw_buf ? FB_SIZE : 0), BUF_W);
+            if (!hasFrame || sc.width != SCREEN_W || sc.height != SCREEN_H) {
+                sceGuClearColor(RGBA(0, 0, 0, 255));
+                sceGuClear(GU_COLOR_BUFFER_BIT);
+            }
+            if (hasFrame)
+                blit_video_frame(g_frameBuf[front], sc.width, sc.height);
+            draw_hud(g_movie_name, (s64)(framePts90k / 90000U), durSec, paused, hudAlpha);
+            sceGuFinish();
+            sceGuSync(0, 0);
 
-        /* Present the buffer just drawn before waiting, so we never draw into
-         * the framebuffer that is currently on screen. */
-        sceDisplaySetFrameBuf((void *)(0x04000000 + (g_draw_buf ? FB_SIZE : 0)), BUF_W,
-                              PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_NEXTFRAME);
-        sceDisplayWaitVblankStart();
+            /* Present the buffer just drawn before waiting, so we never draw into
+             * the framebuffer that is currently on screen. */
+            sceDisplaySetFrameBuf((void *)(0x04000000 + (g_draw_buf ? FB_SIZE : 0)), BUF_W,
+                                  PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_NEXTFRAME);
+            sceDisplayWaitVblankStart();
+            g_draw_buf ^= 1;
+        }
         now = sceKernelGetSystemTimeWide();
-        g_draw_buf ^= 1;
 
 #ifdef PLAYER_TEST
         if (tshotName[0]) {
-            tlog("SHOT %s sec=%u pts=%u aus=%u audPlay=%d paused=%d hasFrame=%d",
-                 tshotName, framePts90k / 90000U, framePts90k, ausDelivered, g_audioPlayed, paused, hasFrame);
+            tlog("SHOT %s sec=%u pts=%u aus=%u audPlay=%d paused=%d screenOff=%d hasFrame=%d",
+                 tshotName, framePts90k / 90000U, framePts90k, ausDelivered, g_audioPlayed, paused, screenOff, hasFrame);
             tshot(tshotName);
         }
 #endif
@@ -1565,7 +1833,11 @@ int main(int argc, char *argv[])
 done_playback:
 
 cleanup:
-    /* Stop audio thread immediately in parallel with drawing exit screen & saving resume state. */
+    /* Restore backlight & clock immediately before drawing exit screen & saving resume state. */
+    if (screenOff == 1)
+        player_display(1);
+    screenOff = 0;
+    set_cpu_fast(1);
     g_audioPaused = 1;
     g_audioQuit = 1;
 
