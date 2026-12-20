@@ -29,6 +29,8 @@ static int s_volume = -1, s_muted = -1;
 static float s_shown;     /* tid kvar att visa */
 static float s_anim;      /* 0→1 in-/uttoning */
 static float s_level;     /* animerad stapel 0–1 */
+static int s_bright = -1;
+static float s_bright_shown, s_bright_anim, s_bright_level;
 static int s_want_shot;   /* 1 = spara nästa bildruta som PNG */
 static int s_shot_done;   /* 1 = en ny skärmbild sparades nyss */
 static float s_shot_shown, s_shot_anim;
@@ -38,6 +40,8 @@ void osd_init(void)
     s_get_param = NULL;
     s_volume = s_muted = -1;
     s_shown = s_anim = 0;
+    s_bright = -1;
+    s_bright_shown = s_bright_anim = s_bright_level = 0;
     if (!launch_supported())
         return;
     u32 f = sctrlHENFindFunction("sceImpose_Driver", "sceImpose_driver", NID_GET_PARAM);
@@ -116,22 +120,55 @@ void osd_update(float dt)
     }
     if (vol >= 0 && vol <= MAX_VOLUME) {
         /* första avläsningen visas inte – bara ändringar */
-        if (s_volume >= 0 && (vol != s_volume || (mute >= 0 && mute != s_muted)))
+        if (s_volume >= 0 && (vol != s_volume || (mute >= 0 && mute != s_muted))) {
             s_shown = SHOW_TIME;
+            s_bright_shown = 0;
+        }
         s_volume = vol;
         s_muted = mute > 0;
+    }
+    int br = get_param(PSP_IMPOSE_BACKLIGHT_BRIGHTNESS);
+    if (br >= 0 && br <= 3) {
+        if (s_bright < 0) {
+            s_bright = br;
+            s_bright_level = (br + 1) / 4.0f;
+        } else if (br != s_bright) {
+            s_bright = br;
+            s_bright_shown = SHOW_TIME;
+            s_shown = 0;
+        }
     }
     if (s_shown > 0)
         s_shown -= dt;
     float target = s_shown > 0 ? 1 : 0;
     s_anim += (target - s_anim) * (1 - expf(-(target > s_anim ? 18.0f : 8.0f) * dt));
+    if (target == 0 && s_anim < 0.01f)
+        s_anim = 0;
     float lv = s_muted ? 0 : s_volume / (float)MAX_VOLUME;
     s_level += (lv - s_level) * (1 - expf(-20.0f * dt));
+
+    if (s_bright_shown > 0)
+        s_bright_shown -= dt;
+    float bt = s_bright_shown > 0 ? 1 : 0;
+    s_bright_anim += (bt - s_bright_anim) * (1 - expf(-(bt > s_bright_anim ? 18.0f : 8.0f) * dt));
+    if (bt == 0 && s_bright_anim < 0.01f)
+        s_bright_anim = 0;
+    if (s_bright >= 0) {
+        float blv = (s_bright + 1) / 4.0f;
+        s_bright_level += (blv - s_bright_level) * (1 - expf(-20.0f * dt));
+    }
 
     if (s_shot_shown > 0)
         s_shot_shown -= dt;
     float st = s_shot_shown > 0 ? 1 : 0;
     s_shot_anim += (st - s_shot_anim) * (1 - expf(-(st > s_shot_anim ? 18.0f : 8.0f) * dt));
+    if (st == 0 && s_shot_anim < 0.01f)
+        s_shot_anim = 0;
+}
+
+int osd_active(void)
+{
+    return s_anim >= 0.01f || s_bright_anim >= 0.01f || s_shot_anim >= 0.01f;
 }
 
 /* Högtalare (låda + kon) med ljudvågor efter nivån, eller ett kryss när ljudet är av */
@@ -167,6 +204,18 @@ static void draw_camera(float cx, float cy, u32 c, u32 bg)
     gfx_circle(cx, cy + 0.7f, 2.0f, c);
 }
 
+static void draw_sun(float cx, float cy, u32 c)
+{
+    gfx_circle(cx, cy, 3.6f, c);
+    u32 cols[2] = { c, c };
+    for (int i = 0; i < 8; i++) {
+        float ang = i * (3.14159265f / 4.0f);
+        float ca = cosf(ang), sa = sinf(ang);
+        float pts[4] = { cx + ca * 5.4f, cy + sa * 5.4f, cx + ca * 7.8f, cy + sa * 7.8f };
+        gfx_stroke(pts, cols, 2, 1.4f);
+    }
+}
+
 void osd_draw(void)
 {
     if (s_shot_anim >= 0.01f) {
@@ -181,6 +230,22 @@ void osd_draw(void)
         gfx_round_rect(x, y, w, h, h / 2, bg);
         draw_camera(x + 22, y + h / 2, light, bg);
         text_draw(x + 38, y + h / 2 + 4.5f, 0.58f, 0, light, ALIGN_LEFT, msg);
+        return;
+    }
+    if (s_bright_anim >= 0.01f && s_bright >= 0) {
+        float a = s_bright_anim, w = 196, h = 34;
+        float x = (SCREEN_W - w) / 2, y = 6 - (1 - a) * 10;
+        gfx_glow(x, y + 2, w, h, 10, RGBA(0, 0, 0, (int)(130 * a)));
+        gfx_round_rect(x, y, w, h, h / 2, RGBA(34, 35, 41, (int)(255 * a)));
+        u32 light = RGBA(240, 240, 245, (int)(255 * a));
+        draw_sun(x + 24, y + h / 2, light);
+        float bx = x + 46, bw = w - 46 - 42, by = y + h / 2 - 2;
+        gfx_round_rect(bx, by, bw, 4, 2, RGBA(255, 255, 255, (int)(45 * a)));
+        if (s_bright_level > 0.005f)
+            gfx_round_rect(bx, by, fmaxf(4, bw * s_bright_level), 4, 2, light);
+        char num[8];
+        snprintf(num, sizeof(num), "%d/4", s_bright + 1);
+        text_draw(x + w - 18, y + h / 2 + 5, 0.62f, 0, light, ALIGN_RIGHT, num);
         return;
     }
     if (s_anim < 0.01f || s_volume < 0)

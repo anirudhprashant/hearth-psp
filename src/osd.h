@@ -21,4 +21,7 @@ void osd_capture(const u32 *vram, int stride);
 /* 1 en gång efter att en ny skärmbild har sparats (så att Bild-fliken kan uppdateras). */
 int osd_take_screenshot_done(void);
 
+/* 1 om volym-, ljusstyrke- eller skärmbildsindikatorn just nu syns eller animeras. */
+int osd_active(void);
+
 #endif

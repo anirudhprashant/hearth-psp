@@ -339,21 +339,31 @@ static int player_display(int on)
 
 #define NID_IMPOSE_GET_PARAM     0x531C9778
 #define NID_IMPOSE_GET_PARAM_660 0xDC3BECFF
+#define NID_IMPOSE_SET_PARAM     0x810FB7FB
+#define NID_IMPOSE_SET_PARAM_660 0x3C318569
 #define VOL_MAX                  30
 #define VOL_SHOW_TIME            1.6f
 
 static void *g_impose_get_param;
+static void *g_impose_set_param;
 static int g_vol = -1, g_muted = -1;
 static float g_vol_shown = 0.0f;
 static float g_vol_anim = 0.0f;
 static float g_vol_level = 0.0f;
+static int g_br = -1;
+static float g_br_shown = 0.0f;
+static float g_br_anim = 0.0f;
+static float g_br_level = 0.0f;
 static u64 g_vol_last_us = 0;
 
 static void vol_osd_init(void)
 {
     g_impose_get_param = NULL;
+    g_impose_set_param = NULL;
     g_vol = g_muted = -1;
     g_vol_shown = g_vol_anim = g_vol_level = 0.0f;
+    g_br = -1;
+    g_br_shown = g_br_anim = g_br_level = 0.0f;
     g_vol_last_us = 0;
     if (!(sctrlSEGetVersion() > 0 || sctrlHENGetVersion() > 0))
         return;
@@ -361,11 +371,30 @@ static void vol_osd_init(void)
     if (!f)
         f = sctrlHENFindFunction("sceImpose_Driver", "sceImpose_driver", NID_IMPOSE_GET_PARAM_660);
     g_impose_get_param = (void *)f;
+    u32 sf = sctrlHENFindFunction("sceImpose_Driver", "sceImpose_driver", NID_IMPOSE_SET_PARAM);
+    if (!sf)
+        sf = sctrlHENFindFunction("sceImpose_Driver", "sceImpose_driver", NID_IMPOSE_SET_PARAM_660);
+    g_impose_set_param = (void *)sf;
 }
 
 static int vol_get_param(int param)
 {
     return g_impose_get_param ? kcall(g_impose_get_param, (u32)param, 0) : -1;
+}
+
+static void player_adjust_brightness(int delta)
+{
+    int cur = vol_get_param(PSP_IMPOSE_BACKLIGHT_BRIGHTNESS);
+    if (cur >= 0 && cur <= 3) {
+        int nb = cur + delta;
+        if (nb < 0) nb = 0;
+        if (nb > 3) nb = 3;
+        if (g_impose_set_param && nb != cur)
+            kcall(g_impose_set_param, PSP_IMPOSE_BACKLIGHT_BRIGHTNESS, (u32)nb);
+        g_br = nb;
+        g_br_shown = VOL_SHOW_TIME;
+        g_vol_shown = 0.0f;
+    }
 }
 
 static int vol_osd_update(u64 now_us)
@@ -390,11 +419,25 @@ static int vol_osd_update(u64 now_us)
         } else {
             if (vol != g_vol || (mute >= 0 && m != g_muted)) {
                 g_vol_shown = VOL_SHOW_TIME;
+                g_br_shown = 0.0f;
                 changed = 1;
             }
             g_vol = vol;
             if (mute >= 0)
                 g_muted = m;
+        }
+    }
+
+    int br = vol_get_param(PSP_IMPOSE_BACKLIGHT_BRIGHTNESS);
+    if (br >= 0 && br <= 3) {
+        if (g_br < 0) {
+            g_br = br;
+            g_br_level = (br + 1) / 4.0f;
+        } else if (br != g_br) {
+            g_br = br;
+            g_br_shown = VOL_SHOW_TIME;
+            g_vol_shown = 0.0f;
+            changed = 1;
         }
     }
 
@@ -406,6 +449,17 @@ static int vol_osd_update(u64 now_us)
         g_vol_anim = 0.0f;
     float lv = g_muted ? 0.0f : g_vol / (float)VOL_MAX;
     g_vol_level += (lv - g_vol_level) * (1.0f - expf(-20.0f * dt));
+
+    if (g_br_shown > 0.0f)
+        g_br_shown -= dt;
+    float bt = g_br_shown > 0.0f ? 1.0f : 0.0f;
+    g_br_anim += (bt - g_br_anim) * (1.0f - expf(-(bt > g_br_anim ? 18.0f : 8.0f) * dt));
+    if (bt == 0.0f && g_br_anim < 0.01f)
+        g_br_anim = 0.0f;
+    if (g_br >= 0) {
+        float blv = (g_br + 1) / 4.0f;
+        g_br_level += (blv - g_br_level) * (1.0f - expf(-20.0f * dt));
+    }
     return changed;
 }
 
@@ -1350,12 +1404,42 @@ static void draw_hud(const char *title, s64 pos_sec, s64 dur_sec, int paused, fl
     fmt_time(tdur, sizeof(tdur), dur_sec);
     draw_text(bx, SCREEN_H - 15.0f, 0.48f, RGBA(244, 246, 250, a_fg), 0, tcur);
     draw_text(SCREEN_W / 2.0f, SCREEN_H - 15.0f, 0.45f, RGBA(208, 214, 224, a_dim), 1,
-              "X Pause  ·  < > 15s  ·  L/R 60s  ·  O Exit");
+              "X Pause  ·  < > 15s  ·  L/R 60s  ·  ^v Bright  ·  O Exit");
     draw_text(SCREEN_W - 18.0f, SCREEN_H - 15.0f, 0.48f, RGBA(208, 214, 224, a_dim), 2, tdur);
+}
+
+static void draw_sun_icon(float cx, float cy, u32 c)
+{
+    draw_round_rect(cx - 3.6f, cy - 3.6f, 7.2f, 7.2f, 3.6f, c);
+    u32 cols[2] = { c, c };
+    for (int i = 0; i < 8; i++) {
+        float ang = i * (3.14159265f / 4.0f);
+        float ca = cosf(ang), sa = sinf(ang);
+        float pts[4] = { cx + ca * 5.4f, cy + sa * 5.4f, cx + ca * 7.8f, cy + sa * 7.8f };
+        draw_stroke(pts, cols, 2, 1.4f);
+    }
 }
 
 static void draw_vol_osd(void)
 {
+    if (g_br_anim >= 0.01f && g_br >= 0) {
+        float a = g_br_anim, w = 196.0f, h = 34.0f;
+        float x = (SCREEN_W - w) * 0.5f, y = 6.0f - (1.0f - a) * 10.0f;
+        draw_round_rect(x - 8.0f, y + 2.0f - 8.0f, w + 16.0f, h + 16.0f, h * 0.5f + 8.0f, RGBA(0, 0, 0, (int)(20 * a)));
+        draw_round_rect(x - 5.0f, y + 2.0f - 5.0f, w + 10.0f, h + 10.0f, h * 0.5f + 5.0f, RGBA(0, 0, 0, (int)(34 * a)));
+        draw_round_rect(x - 2.5f, y + 2.0f - 2.5f, w + 5.0f, h + 5.0f, h * 0.5f + 2.5f, RGBA(0, 0, 0, (int)(52 * a)));
+        draw_round_rect(x, y, w, h, h * 0.5f, RGBA(34, 35, 41, (int)(255 * a)));
+        u32 light = RGBA(240, 240, 245, (int)(255 * a));
+        draw_sun_icon(x + 24.0f, y + h * 0.5f, light);
+        float bx = x + 46.0f, bw = w - 46.0f - 42.0f, by = y + h * 0.5f - 2.0f;
+        draw_round_rect(bx, by, bw, 4.0f, 2.0f, RGBA(255, 255, 255, (int)(45 * a)));
+        if (g_br_level > 0.005f)
+            draw_round_rect(bx, by, fmaxf(4.0f, bw * g_br_level), 4.0f, 2.0f, light);
+        char num[8];
+        snprintf(num, sizeof(num), "%d/4", g_br + 1);
+        draw_text(x + w - 18.0f, y + h * 0.5f + 5.0f, 0.62f, light, 2, num);
+        return;
+    }
     if (g_vol_anim < 0.01f || g_vol < 0)
         return;
     float a = g_vol_anim, w = 196.0f, h = 34.0f;
@@ -1740,9 +1824,9 @@ int main(int argc, char *argv[])
             continue;
         }
 
-        int volWasVis = (g_vol_anim >= 0.01f);
+        int volWasVis = (g_vol_anim >= 0.01f || g_br_anim >= 0.01f);
         int volChanged = vol_osd_update(now);
-        int volActive = (g_vol_anim >= 0.01f);
+        int volActive = (g_vol_anim >= 0.01f || g_br_anim >= 0.01f);
         if (paused && (volChanged || volActive || volWasVis)) {
             needRedraw = 1;
             if (volChanged)
@@ -1783,7 +1867,19 @@ int main(int argc, char *argv[])
             seekDelta = 60;
         } else if (pressed & PSP_CTRL_LTRIGGER) {
             seekDelta = -60;
-        } else if (pressed & (PSP_CTRL_TRIANGLE | PSP_CTRL_UP | PSP_CTRL_DOWN)) {
+        } else if (pressed & PSP_CTRL_UP) {
+            player_adjust_brightness(1);
+            if (paused) {
+                pauseIdleUs = now;
+                needRedraw = 1;
+            }
+        } else if (pressed & PSP_CTRL_DOWN) {
+            player_adjust_brightness(-1);
+            if (paused) {
+                pauseIdleUs = now;
+                needRedraw = 1;
+            }
+        } else if (pressed & PSP_CTRL_TRIANGLE) {
             if (hudUntil > now)
                 hudUntil = 0;
             else

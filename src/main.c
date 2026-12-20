@@ -202,6 +202,30 @@ static void app_start(EntryList *list, Ui *ui, int boot)
 
 /* Viloläge med sidoknappen: när PSP:n somnar pausas musik och förhandsvisning, och GU:n
  * vilar tills PSP:n har vaknat klart och minneskortet monterats om. */
+static int s_dark_clock_saved, s_saved_cpu = 222, s_saved_bus = 111;
+
+static void dark_clock_down(int music_playing)
+{
+    if (!s_dark_clock_saved) {
+        int cpu = scePowerGetCpuClockFrequency();
+        int bus = scePowerGetBusClockFrequency();
+        s_saved_cpu = cpu >= 222 ? cpu : 222;
+        s_saved_bus = bus >= 111 ? bus : 111;
+        s_dark_clock_saved = 1;
+    }
+    int c = music_playing ? 111 : 66;
+    int b = music_playing ? 55 : 33;
+    scePowerSetClockFrequency(c, c, b);
+}
+
+static void dark_clock_restore(void)
+{
+    if (!s_dark_clock_saved)
+        return;
+    scePowerSetClockFrequency(s_saved_cpu, s_saved_cpu, s_saved_bus);
+    s_dark_clock_saved = 0;
+}
+
 static void sleep_and_wake(Ui *ui, int in_settings, int show_boot, int was_dark)
 {
     int music = music_state() == MUSIC_PLAYING;
@@ -620,6 +644,7 @@ int main(int argc, char *argv[])
     float up = 0; /* sekunder i menyn – för startskyddet */
     float idle = 0; /* sekunder utan knapptryck – för skärm av och viloläge */
     int dark = 0;   /* skärmen är släckt: 1 = av (ARK), 2 = bara svart bild */
+    int dark_wait_release = 0;
     int wake_guard = 0;
     int last_music_tick = -1;
     u64 last = sceKernelGetSystemTimeWide();
@@ -631,8 +656,10 @@ int main(int argc, char *argv[])
         if (sys_power_sleeping() || sys_power_resumed()) {
             int was_dark = dark;
             int show_boot = (g_boot_anim && ui.launch < 0 && !s_safe);
+            dark_clock_restore();
             dark = 0;
             s_dark = 0;
+            dark_wait_release = 0;
             idle = 0;
             wake_guard = 0;
             sleep_and_wake(&ui, in_settings, show_boot, was_dark);
@@ -671,7 +698,19 @@ int main(int argc, char *argv[])
         int stick_active = !(in.held & PSP_CTRL_HOLD) && (in.lx < 40 || in.lx > 215 || in.ly < 40 || in.ly > 215);
         int active = (in.held & ~PSP_CTRL_HOLD) || stick_active;
         idle = active ? 0 : idle + dt;
+        if (dark && dark_wait_release) {
+            if (!active)
+                dark_wait_release = 0;
+            if (dark == 2) {
+                gfx_begin(RGBA(0, 0, 0, 255));
+                gfx_end();
+            } else {
+                sceKernelDelayThread(16000);
+            }
+            continue;
+        }
         if (dark && active) { /* knappen som tände skärmen gör inget annat */
+            dark_clock_restore();
             if (dark == 1)
                 sys_display(1);
             dark = 0;
@@ -709,6 +748,7 @@ int main(int argc, char *argv[])
             preview_pause(1);
             dark = sys_display(0) ? 1 : 2;
             s_dark = dark;
+            dark_clock_down(music_state() == MUSIC_PLAYING);
         }
         if (g_auto_sleep && idle >= SLEEP_S[g_auto_sleep] && music_state() != MUSIC_PLAYING) {
             /* Keep dark == 1 until wake so backlight does not flash on before suspend. */
@@ -747,6 +787,16 @@ int main(int argc, char *argv[])
                 }
             } else if (action != SA_NONE) {
                 settings_commit();
+                if (action == SA_SUSPEND && music_state() == MUSIC_PLAYING) {
+                    preview_pause(1);
+                    dark = sys_display(0) ? 1 : 2;
+                    s_dark = dark;
+                    dark_clock_down(1);
+                    dark_wait_release = 1;
+                    idle = 0;
+                    old = in.held;
+                    continue;
+                }
                 if (run_action(action, &list, &ui) && s_running) {
                     app_start(&list, &ui, 0);
                     in_settings = 0;
@@ -784,6 +834,16 @@ int main(int argc, char *argv[])
             continue;
         }
         if (action == UI_ACTION) { /* Control Center: viloläge, USB, filer, XMB, omstart, stäng av */
+            if (ui.cc_action == SA_SUSPEND && music_state() == MUSIC_PLAYING) {
+                preview_pause(1);
+                dark = sys_display(0) ? 1 : 2;
+                s_dark = dark;
+                dark_clock_down(1);
+                dark_wait_release = 1;
+                idle = 0;
+                old = in.held;
+                continue;
+            }
             if (run_action(ui.cc_action, &list, &ui) && s_running)
                 app_start(&list, &ui, 0);
             if (ui.cc_action == SA_CAMPFIRE) {
@@ -819,6 +879,7 @@ int main(int argc, char *argv[])
     }
 
     /* HOME → Avsluta: till XMB (även när psp5 är ARK:s launcher) */
+    dark_clock_restore();
     if (dark == 1)
         sys_display(1);
     dark = s_dark = 0;

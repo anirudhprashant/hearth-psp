@@ -23,6 +23,7 @@
 #include "config.h"
 #include "gfx.h"
 #include "image.h"
+#include "osd.h"
 #include "sound.h"
 #include "system.h"
 #include "testrun.h"
@@ -1394,6 +1395,7 @@ static void draw_reader_frame(const BookEntry *book, int menu_open, int menu_tab
         }
     }
 
+    osd_draw();
     gfx_end();
 }
 
@@ -1779,6 +1781,8 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
     int dirty = 2;
     int dark = 0;
     int last_minute = -1;
+    int stick_dir_prev = 0;
+    u64 stick_next_us = 0;
 
     char toast[64] = "L/R Page  ·  △ Menu  ·  SELECT Bookmark";
     u64 start_t = sceKernelGetSystemTimeWide();
@@ -1818,6 +1822,7 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
         old = b;
 
         if (dark) {
+            stick_dir_prev = 0;
             if (pressed) {
                 if (dark == 1)
                     sys_display(1);
@@ -1829,6 +1834,44 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
             }
             sceKernelDelayThread(40000);
             continue;
+        }
+
+        int osd_was = osd_active();
+        osd_update(dt);
+        int osd_now = osd_active();
+        if (osd_now || osd_was) {
+            if (dirty < 1)
+                dirty = 1;
+            books_set_cpu_fast(1);
+        }
+
+        if (!menu_open && !(pad.Buttons & PSP_CTRL_HOLD)) {
+            int sdir = 0;
+            if (s_rot == 0)
+                sdir = pad.Ly < 50 ? 1 : (pad.Ly > 205 ? -1 : 0);
+            else if (s_rot == 1)
+                sdir = pad.Lx < 50 ? 1 : (pad.Lx > 205 ? -1 : 0);
+            else
+                sdir = pad.Lx > 205 ? 1 : (pad.Lx < 50 ? -1 : 0);
+            if (sdir != 0 && (sdir != stick_dir_prev || now >= stick_next_us)) {
+                int b = sys_brightness();
+                if (b >= 1 && b <= 4) {
+                    int nb = b + sdir;
+                    if (nb < 1) nb = 1;
+                    if (nb > 4) nb = 4;
+                    sys_set_brightness(nb);
+                    snprintf(toast, sizeof(toast), "Brightness %d/4", nb);
+                    toast_until = now + 1200000ULL;
+                    sound_play(SND_TOGGLE);
+                    last_input = now;
+                    dirty = 2;
+                    books_set_cpu_fast(1);
+                }
+                stick_next_us = now + 350000ULL;
+            }
+            stick_dir_prev = sdir;
+        } else {
+            stick_dir_prev = 0;
         }
 
         /* Update minute clock once per minute while idle */
@@ -1998,7 +2041,8 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
             draw_reader_frame(book, menu_open, menu_tab, chap_sel, chap_scroll, bmk_sel, opt_sel, toast);
             dirty--;
         } else {
-            books_set_cpu_fast(0);
+            if (!osd_now)
+                books_set_cpu_fast(0);
             if (g_screen_off > 0 && (now - last_input) >= (u64)SCREEN_OFF_S[g_screen_off] * 1000000ULL) {
                 book->saved_off = s_cur_off;
                 save_prefs_and_positions(all_books, nbooks);
