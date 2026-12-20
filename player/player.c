@@ -956,7 +956,7 @@ static int sound_thread(SceSize args, void *argp)
     }
 
     if (ok) {
-        for (int i = 0; i < 40 && sceAudioSRCChRelease() < 0; i++)
+        for (int i = 0; i < 6 && sceAudioSRCChRelease() < 0; i++)
             sceKernelDelayThread(5000);
     }
     return 0;
@@ -989,6 +989,16 @@ static void fmt_time(char *out, int out_sz, s64 sec)
         snprintf(out, out_sz, "%02d:%02d", m, r);
 }
 
+static u32 player_accent(u8 alpha)
+{
+    ScePspDateTime now;
+    int hr = (sceRtcGetCurrentClockLocalTime(&now) >= 0) ? now.hour : 12;
+    return (hr >= 5 && hr <= 10)  ? RGBA(146, 206, 232, alpha) /* Morning: Frost Sky */
+         : (hr >= 11 && hr <= 16) ? RGBA(110, 212, 168, alpha) /* Day: Boreal Emerald */
+         : (hr >= 17 && hr <= 20) ? RGBA(126, 184, 255, alpha) /* Evening: Alpine Twilight */
+                                  : RGBA(122, 214, 242, alpha);/* Night: Aurora Ice Cyan */
+}
+
 static void draw_hud(const char *title, s64 pos_sec, s64 dur_sec, int paused, float alpha)
 {
     if (alpha <= 0.01f)
@@ -1015,11 +1025,7 @@ static void draw_hud(const char *title, s64 pos_sec, s64 dur_sec, int paused, fl
         else
             snprintf(info, sizeof(info), "%02d:%02d", now.hour, now.minute);
     }
-    int hr = have_time ? now.hour : 12;
-    u32 accent = (hr >= 5 && hr <= 10)  ? RGBA(146, 206, 232, a_fg) /* Morning: Frost Sky */
-               : (hr >= 11 && hr <= 16) ? RGBA(110, 212, 168, a_fg) /* Day: Boreal Emerald */
-               : (hr >= 17 && hr <= 20) ? RGBA(126, 184, 255, a_fg) /* Evening: Alpine Twilight */
-                                        : RGBA(122, 214, 242, a_fg);/* Night: Aurora Ice Cyan */
+    u32 accent = player_accent((u8)a_fg);
     float iw = text_w(0.48f, info);
     text_ellipsis(fit, sizeof(fit), clean, 0.62f, SCREEN_W - 44.0f - iw);
     draw_text(18.0f, 24.0f, 0.62f, RGBA(244, 246, 250, a_fg), 0, fit);
@@ -1107,11 +1113,6 @@ int main(int argc, char *argv[])
     tload_script();
 #endif
 
-    int m_av = 0, m_mb = 0, m_aac = 0, m_mp4 = 0;
-    int mpeg_inited = 0, avc_res_inited = 0, mpeg_created = 0;
-    int mp4_inited = 0, mp4_created = 0;
-    int vtrack_reg = 0, vbuf_ok = 0;
-    int atrack_reg = 0, abuf_ok = 0, aac_res_ok = 0, aac_ok = 0;
     int has_audio = 0;
     SceUID sound_th = -1;
     int save_sec = 0;
@@ -1135,22 +1136,16 @@ int main(int argc, char *argv[])
     /* 3. Load Sony AV modules via sceUtilityLoadModule */
     int r;
     if ((r = load_mod(PSP_MODULE_AV_AVCODEC)) < 0) { show_error("AVCODEC load failed", r); goto cleanup; }
-    m_av = r;
     if ((r = load_mod(PSP_MODULE_AV_MPEGBASE)) < 0) { show_error("MPEGBASE load failed", r); goto cleanup; }
-    m_mb = r;
     if ((r = load_mod(PSP_MODULE_AV_AAC)) < 0) { show_error("AAC load failed", r); goto cleanup; }
-    m_aac = r;
     if ((r = load_mod(PSP_MODULE_AV_MP4)) < 0) { show_error("MP4 load failed", r); goto cleanup; }
-    m_mp4 = r;
 
     /* 4. Initialize Sony MPEG AVC decoder (claims 0x08C00000) */
     r = sceMpegInit();
     if (r < 0) { show_error("sceMpegInit failed", r); goto cleanup; }
-    mpeg_inited = 1;
 
     r = sceMpegAvcResourceInit(1);
     if (r < 0) { show_error("sceMpegAvcResourceInit failed", r); goto cleanup; }
-    avc_res_inited = 1;
 
     void *decTop = sceMpegAvcResourceGetAvcDecTopAddr();
     void *esBuf  = sceMpegAvcResourceGetAvcEsBuf();
@@ -1162,19 +1157,16 @@ int main(int argc, char *argv[])
 
     r = sceMpegCreate(&g_mpeg, mpegData, mpegSize, NULL, 512, 1, (int)decTop);
     if (r != 0) { show_error("sceMpegCreate failed", r); goto cleanup; }
-    mpeg_created = 1;
 
     /* 5. Initialize Sony MP4 container reader (before loading HUD font for max headroom) */
     r = sceMp4Init(1, 1);
     if (r < 0) { show_error("sceMp4Init failed", r); goto cleanup; }
-    mp4_inited = 1;
 
     void *readBuf = alloc_high(0x40000);
     if (!readBuf) { show_error("Out of memory (readBuf)", 0); goto cleanup; }
 
     r = sceMp4Create(g_mp4, &cb_container, readBuf, 0x40000);
     if (r != 0) { show_error("sceMp4Create failed", r); goto cleanup; }
-    mp4_created = 1;
 
     u32 movieInfo[16] = { 0 };
     sceMp4GetMovieInfo(g_mp4, movieInfo);
@@ -1182,7 +1174,6 @@ int main(int argc, char *argv[])
     /* 6. Register video track */
     r = sceMp4RegistTrack(g_mp4, MP4_TRACK_VIDEO, 0, &cb_video, g_videoTrack);
     if (r != 0) { show_error("No H.264 video track", r); goto cleanup; }
-    vtrack_reg = 1;
 
     int vNum = 32;
     int vMax = (int)sc.max_vid_sample;
@@ -1192,7 +1183,6 @@ int main(int argc, char *argv[])
 
     r = sceMp4TrackSampleBufConstruct(g_mp4, g_videoTrack, vBuf, vSize, vNum, vMax, vMax * 4, 0x10000);
     if (r != 0) { show_error("Video sample buf failed", r); goto cleanup; }
-    vbuf_ok = 1;
 
     sceMpegInitAu(&g_mpeg, esBuf, &g_videoAu);
     u32 videoInfo[16] = { 0 };
@@ -1205,23 +1195,19 @@ int main(int argc, char *argv[])
     u32 audioTotal = 0;
     if (sceMp4GetNumberOfSpecificTrack(g_mp4, MP4_TRACK_AUDIO) > 0) {
         if (sceMp4RegistTrack(g_mp4, MP4_TRACK_AUDIO, 0, &cb_audio, g_audioTrack) == 0) {
-            atrack_reg = 1;
             int aMax = (int)sc.max_aud_sample;
             int aSize = sceMp4TrackSampleBufQueryMemSize(MP4_TRACK_AUDIO, 50, aMax, 0x4000, 0x10000);
             void *aBuf = alloc_high(aSize);
             void *audioEs = alloc_high(0x10000);
             if (aBuf && audioEs &&
                 sceMp4TrackSampleBufConstruct(g_mp4, g_audioTrack, aBuf, aSize, 50, aMax, 0x4000, 0x10000) == 0) {
-                abuf_ok = 1;
                 sceMpegInitAu(&g_mpeg, audioEs, &g_audioAu);
                 u32 audioInfo[16] = { 0 };
                 sceMp4GetAacTrackInfoData(g_mp4, g_audioTrack, audioInfo);
                 audioTotal = audioInfo[2];
                 g_sampleRate = audioInfo[3] ? (int)audioInfo[3] : 48000;
                 if (sceMp4AacDecodeInitResource(1) == 0) {
-                    aac_res_ok = 1;
                     if (sceMp4AacDecodeInit(g_aac) == 0) {
-                        aac_ok = 1;
                         has_audio = 1;
                     }
                 }
@@ -1579,48 +1565,46 @@ int main(int argc, char *argv[])
 done_playback:
 
 cleanup:
-    save_resume_sec(g_movie_name, save_sec);
-
-    if (sound_th >= 0) {
-        g_audioQuit = 1;
-        SceUInt to = 500000;
-        sceKernelWaitThreadEnd(sound_th, &to);
-        sceKernelDeleteThread(sound_th);
-    }
+    /* Stop audio thread immediately in parallel with drawing exit screen & saving resume state. */
+    g_audioPaused = 1;
+    g_audioQuit = 1;
 
     if (g_gu_ready) {
-        sceGuDisplay(GU_FALSE);
-        sceGuTerm();
-        g_gu_ready = 0;
-    }
-    if (g_font) {
-        intraFontUnload(g_font);
-        g_font = NULL;
-        intraFontShutdown();
+        sceGuStart(GU_DIRECT, g_list);
+        sceGuDrawBufferList(GU_PSM_8888, (void *)(g_draw_buf ? FB_SIZE : 0), BUF_W);
+        sceGuClearColor(RGBA(10, 17, 19, 255));
+        sceGuClear(GU_COLOR_BUFFER_BIT);
+        if (g_font)
+            draw_text(SCREEN_W / 2, SCREEN_H / 2 + 4.0f, 0.62f, RGBA(244, 246, 248, 240), 1, "Returning to Hearth...");
+        draw_rect(SCREEN_W / 2 - 20.0f, SCREEN_H / 2 + 16.0f, 40.0f, 2.0f, player_accent(220));
+        sceGuFinish();
+        sceGuSync(0, 0);
+        sceDisplaySetFrameBuf((void *)(0x04000000 + (g_draw_buf ? FB_SIZE : 0)), BUF_W,
+                              PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_NEXTFRAME);
+        sceDisplayWaitVblankStart();
+#ifdef PLAYER_TEST
+        if (g_tactive)
+            tshot("exiting");
+#endif
     }
 
-    if (aac_ok) sceMp4AacDecodeExit(g_aac);
-    if (aac_res_ok) sceMp4AacDecodeTermResource();
-    if (abuf_ok) sceMp4TrackSampleBufDestruct(g_mp4, g_audioTrack);
-    if (atrack_reg) sceMp4UnregistTrack(g_mp4, g_audioTrack);
-    if (vbuf_ok) sceMp4TrackSampleBufDestruct(g_mp4, g_videoTrack);
-    if (vtrack_reg) sceMp4UnregistTrack(g_mp4, g_videoTrack);
-    if (mp4_created) sceMp4Delete(g_mp4);
-    if (mp4_inited) sceMp4Finish();
-    if (mpeg_created) sceMpegDelete(&g_mpeg);
-    if (avc_res_inited) sceMpegAvcResourceFinish();
-    if (mpeg_inited) sceMpegFinish();
-
+    save_resume_sec(g_movie_name, save_sec);
     fs_close(&g_fs_audio);
     fs_close(&g_fs_video);
     fs_close(&g_fs_container);
-    free_all_high();
 
-    if (m_mp4) sceUtilityUnloadModule(PSP_MODULE_AV_MP4);
-    if (m_aac) sceUtilityUnloadModule(PSP_MODULE_AV_AAC);
-    if (m_mb)  sceUtilityUnloadModule(PSP_MODULE_AV_MPEGBASE);
-    if (m_av)  sceUtilityUnloadModule(PSP_MODULE_AV_AVCODEC);
+    if (sound_th >= 0) {
+        SceUInt to = 100000;
+        if (sceKernelWaitThreadEnd(sound_th, &to) < 0)
+            sceKernelTerminateThread(sound_th);
+        sceKernelDeleteThread(sound_th);
+    }
 
+#ifdef PLAYER_TEST
+    tlog("FAST_EXIT save_sec=%d", save_sec);
+#endif
+    /* Skip slow redundant GU/font/MP4/MPEG/utility module teardowns:
+     * sceKernelExitGame() atomically resets user memory, ME, and AV modules. */
     sceKernelExitGame();
     return 0;
 }
