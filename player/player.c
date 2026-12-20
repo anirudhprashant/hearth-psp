@@ -15,10 +15,12 @@
 #include <psputility.h>
 #include <psputility_modules.h>
 #include <pspmpeg.h>
+#include <pspimpose_driver.h>
 #include <kubridge.h>
 #include <systemctrl.h>
 #include <systemctrl_se.h>
 #include <intraFont.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -333,6 +335,80 @@ static int player_display(int on)
     return 1;
 }
 
+/* --- Volume bar OSD (matches Hearth src/osd.c) --- */
+
+#define NID_IMPOSE_GET_PARAM     0x531C9778
+#define NID_IMPOSE_GET_PARAM_660 0xDC3BECFF
+#define VOL_MAX                  30
+#define VOL_SHOW_TIME            1.6f
+
+static void *g_impose_get_param;
+static int g_vol = -1, g_muted = -1;
+static float g_vol_shown = 0.0f;
+static float g_vol_anim = 0.0f;
+static float g_vol_level = 0.0f;
+static u64 g_vol_last_us = 0;
+
+static void vol_osd_init(void)
+{
+    g_impose_get_param = NULL;
+    g_vol = g_muted = -1;
+    g_vol_shown = g_vol_anim = g_vol_level = 0.0f;
+    g_vol_last_us = 0;
+    if (!(sctrlSEGetVersion() > 0 || sctrlHENGetVersion() > 0))
+        return;
+    u32 f = sctrlHENFindFunction("sceImpose_Driver", "sceImpose_driver", NID_IMPOSE_GET_PARAM);
+    if (!f)
+        f = sctrlHENFindFunction("sceImpose_Driver", "sceImpose_driver", NID_IMPOSE_GET_PARAM_660);
+    g_impose_get_param = (void *)f;
+}
+
+static int vol_get_param(int param)
+{
+    return g_impose_get_param ? kcall(g_impose_get_param, (u32)param, 0) : -1;
+}
+
+static int vol_osd_update(u64 now_us)
+{
+    float dt = 1.0f / 60.0f;
+    if (g_vol_last_us > 0 && now_us > g_vol_last_us) {
+        dt = (float)(now_us - g_vol_last_us) / 1000000.0f;
+        if (dt < 0.001f) dt = 0.001f;
+        if (dt > 0.1f) dt = 0.1f;
+    }
+    g_vol_last_us = now_us;
+
+    int changed = 0;
+    int vol = vol_get_param(PSP_IMPOSE_MAIN_VOLUME);
+    int mute = vol_get_param(PSP_IMPOSE_MUTE);
+    if (vol >= 0 && vol <= VOL_MAX) {
+        int m = mute > 0;
+        if (g_vol < 0) {
+            g_vol = vol;
+            g_muted = m;
+            g_vol_level = m ? 0.0f : vol / (float)VOL_MAX;
+        } else {
+            if (vol != g_vol || (mute >= 0 && m != g_muted)) {
+                g_vol_shown = VOL_SHOW_TIME;
+                changed = 1;
+            }
+            g_vol = vol;
+            if (mute >= 0)
+                g_muted = m;
+        }
+    }
+
+    if (g_vol_shown > 0.0f)
+        g_vol_shown -= dt;
+    float target = g_vol_shown > 0.0f ? 1.0f : 0.0f;
+    g_vol_anim += (target - g_vol_anim) * (1.0f - expf(-(target > g_vol_anim ? 18.0f : 8.0f) * dt));
+    if (target == 0.0f && g_vol_anim < 0.01f)
+        g_vol_anim = 0.0f;
+    float lv = g_muted ? 0.0f : g_vol / (float)VOL_MAX;
+    g_vol_level += (lv - g_vol_level) * (1.0f - expf(-20.0f * dt));
+    return changed;
+}
+
 static void set_cpu_fast(int fast)
 {
     if (fast && !g_cpu_fast) {
@@ -466,6 +542,86 @@ static void draw_grad_v(float x, float y, float w, float h, u32 top, u32 bot)
     v[3] = (CVert){ bot, x + w, y + h, 0 };
     sceGuDisable(GU_TEXTURE_2D);
     sceGuDrawArray(GU_TRIANGLE_STRIP, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 4, 0, v);
+}
+
+static void draw_quad(const float *xy, const u32 *colors)
+{
+    CVert *v = (CVert *)sceGuGetMemory(4 * sizeof(CVert));
+    for (int i = 0; i < 4; i++)
+        v[i] = (CVert){ colors[i], xy[i * 2], xy[i * 2 + 1], 0 };
+    sceGuDisable(GU_TEXTURE_2D);
+    sceGuDrawArray(GU_TRIANGLE_STRIP, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 4, 0, v);
+}
+
+static void draw_stroke(const float *xy, const u32 *colors, int n, float width)
+{
+    if (n < 2)
+        return;
+    CVert *v = (CVert *)sceGuGetMemory(n * 2 * sizeof(CVert));
+    float h = width / 2.0f;
+    for (int i = 0; i < n; i++) {
+        int a = i > 0 ? i - 1 : i, b = i < n - 1 ? i + 1 : i;
+        float dx = xy[b * 2] - xy[a * 2], dy = xy[b * 2 + 1] - xy[a * 2 + 1];
+        float len = sqrtf(dx * dx + dy * dy);
+        if (len < 1e-4f)
+            len = 1.0f;
+        float nx = -dy / len * h, ny = dx / len * h;
+        v[i * 2] = (CVert){ colors[i], xy[i * 2] + nx, xy[i * 2 + 1] + ny, 0 };
+        v[i * 2 + 1] = (CVert){ colors[i], xy[i * 2] - nx, xy[i * 2 + 1] - ny, 0 };
+    }
+    sceGuDisable(GU_TEXTURE_2D);
+    sceGuDrawArray(GU_TRIANGLE_STRIP, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, n * 2, 0, v);
+}
+
+static void draw_round_rect(float x, float y, float w, float h, float r, u32 color)
+{
+    if (w <= 0.0f || h <= 0.0f)
+        return;
+    r = fminf(r, fminf(w * 0.5f, h * 0.5f));
+    const int seg = 8;
+    const int count = 1 + 4 * (seg + 1) + 1; /* center + 4 corners + closing vertex = 38 */
+    CVert *v = (CVert *)sceGuGetMemory(count * sizeof(CVert));
+    float cx = x + w * 0.5f, cy = y + h * 0.5f;
+    int idx = 0;
+    v[idx++] = (CVert){ color, cx, cy, 0 };
+
+    static const float PI_2 = 1.57079632679f;
+    float corner_x[4] = { x + w - r, x + r,     x + r,     x + w - r };
+    float corner_y[4] = { y + r,     y + r,     y + h - r, y + h - r };
+    float base_a[4]   = { -PI_2,     -2 * PI_2, -3 * PI_2, 0.0f };
+    for (int c = 0; c < 4; c++) {
+        for (int i = 0; i <= seg; i++) {
+            float ang = base_a[c] - (float)i / seg * PI_2;
+            v[idx++] = (CVert){ color, corner_x[c] + cosf(ang) * r, corner_y[c] + sinf(ang) * r, 0 };
+        }
+    }
+    v[idx++] = v[1];
+    sceGuDisable(GU_TEXTURE_2D);
+    sceGuDrawArray(GU_TRIANGLE_FAN, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, idx, 0, v);
+}
+
+static void draw_speaker_icon(float x, float y, float level, int muted, u32 c, u32 dim)
+{
+    draw_rect(x, y - 3, 4, 6, c);
+    float cone[8] = { x + 3.5f, y - 3, x + 9, y - 7.5f, x + 3.5f, y + 3, x + 9, y + 7.5f };
+    u32 cc[4] = { c, c, c, c };
+    draw_quad(cone, cc);
+    if (muted) {
+        float a[4] = { x + 12, y - 4, x + 19, y + 4 }, b[4] = { x + 19, y - 4, x + 12, y + 4 };
+        draw_stroke(a, cc, 2, 1.6f);
+        draw_stroke(b, cc, 2, 1.6f);
+        return;
+    }
+    for (int k = 0; k < 3; k++) {
+        float r = 5 + k * 3.5f, pts[10];
+        u32 col = level > (k + 0.5f) / 3.5f ? c : dim, cols[5] = { col, col, col, col, col };
+        for (int i = 0; i < 5; i++) {
+            float ang = (-40 + i * 20) * 3.14159265f / 180.0f;
+            pts[i * 2] = x + 9 + cosf(ang) * r;
+            pts[i * 2 + 1] = y + sinf(ang) * r;
+        }
+        draw_stroke(pts, cols, 5, 1.4f);
+    }
 }
 
 static float text_w(float size, const char *s)
@@ -1198,6 +1354,27 @@ static void draw_hud(const char *title, s64 pos_sec, s64 dur_sec, int paused, fl
     draw_text(SCREEN_W - 18.0f, SCREEN_H - 15.0f, 0.48f, RGBA(208, 214, 224, a_dim), 2, tdur);
 }
 
+static void draw_vol_osd(void)
+{
+    if (g_vol_anim < 0.01f || g_vol < 0)
+        return;
+    float a = g_vol_anim, w = 196.0f, h = 34.0f;
+    float x = (SCREEN_W - w) * 0.5f, y = 6.0f - (1.0f - a) * 10.0f;
+    draw_round_rect(x - 8.0f, y + 2.0f - 8.0f, w + 16.0f, h + 16.0f, h * 0.5f + 8.0f, RGBA(0, 0, 0, (int)(20 * a)));
+    draw_round_rect(x - 5.0f, y + 2.0f - 5.0f, w + 10.0f, h + 10.0f, h * 0.5f + 5.0f, RGBA(0, 0, 0, (int)(34 * a)));
+    draw_round_rect(x - 2.5f, y + 2.0f - 2.5f, w + 5.0f, h + 5.0f, h * 0.5f + 2.5f, RGBA(0, 0, 0, (int)(52 * a)));
+    draw_round_rect(x, y, w, h, h * 0.5f, RGBA(34, 35, 41, (int)(255 * a)));
+    u32 light = RGBA(240, 240, 245, (int)(255 * a)), dim = RGBA(240, 240, 245, (int)(70 * a));
+    draw_speaker_icon(x + 16.0f, y + h * 0.5f, g_vol_level, g_muted, light, dim);
+    float bx = x + 46.0f, bw = w - 46.0f - 42.0f, by = y + h * 0.5f - 2.0f;
+    draw_round_rect(bx, by, bw, 4.0f, 2.0f, RGBA(255, 255, 255, (int)(45 * a)));
+    if (g_vol_level > 0.005f)
+        draw_round_rect(bx, by, fmaxf(4.0f, bw * g_vol_level), 4.0f, 2.0f, light);
+    char num[8];
+    snprintf(num, sizeof(num), "%d", g_muted ? 0 : g_vol);
+    draw_text(x + w - 18.0f, y + h * 0.5f + 5.0f, 0.62f, light, 2, num);
+}
+
 /* --- Module load helper --- */
 
 static int load_mod(int id)
@@ -1237,6 +1414,7 @@ int main(int argc, char *argv[])
 {
     setup_callbacks();
     player_display_init();
+    vol_osd_init();
     if (scePowerGetCpuClockFrequency() < 333)
         scePowerSetClockFrequency(333, 333, 166);
     g_cpu_fast = 1;
@@ -1490,6 +1668,7 @@ int main(int argc, char *argv[])
             hudUntil = ~0ULL;
             needRedraw = 1;
             pauseIdleUs = sceKernelGetSystemTimeWide();
+            g_vol_last_us = 0;
             old = ~0u;
             /* Wait up to 3.0s for Memory Stick remount before reopening handles. */
             SceIoStat st;
@@ -1559,6 +1738,15 @@ int main(int argc, char *argv[])
 #endif
             sceKernelDelayThread(50000);
             continue;
+        }
+
+        int volWasVis = (g_vol_anim >= 0.01f);
+        int volChanged = vol_osd_update(now);
+        int volActive = (g_vol_anim >= 0.01f);
+        if (paused && (volChanged || volActive || volWasVis)) {
+            needRedraw = 1;
+            if (volChanged)
+                pauseIdleUs = now;
         }
 
         int seekDelta = 0;
@@ -1785,6 +1973,7 @@ int main(int argc, char *argv[])
                 if (hasFrame)
                     blit_video_frame(g_frameBuf[front], sc.width, sc.height);
                 draw_hud(g_movie_name, (s64)(framePts90k / 90000U), durSec, paused, hudAlpha);
+                draw_vol_osd();
                 sceGuFinish();
                 sceGuSync(0, 0);
                 sceDisplaySetFrameBuf((void *)(0x04000000 + (g_draw_buf ? FB_SIZE : 0)), BUF_W,
@@ -1792,7 +1981,8 @@ int main(int argc, char *argv[])
                 sceDisplayWaitVblankStart();
                 g_draw_buf ^= 1;
                 needRedraw = 0;
-                set_cpu_fast(0);
+                if (!volActive)
+                    set_cpu_fast(0);
             } else {
                 if (screenOffSec > 0 && (now - pauseIdleUs) >= (u64)screenOffSec * 1000000ULL) {
                     if (player_display(0)) {
@@ -1827,6 +2017,7 @@ int main(int argc, char *argv[])
             if (hasFrame)
                 blit_video_frame(g_frameBuf[front], sc.width, sc.height);
             draw_hud(g_movie_name, (s64)(framePts90k / 90000U), durSec, paused, hudAlpha);
+            draw_vol_osd();
             sceGuFinish();
             sceGuSync(0, 0);
 
