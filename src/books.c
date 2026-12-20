@@ -18,6 +18,7 @@
 #include <string.h>
 #include <strings.h>
 #include "books.h"
+#include "config.h"
 #include "gfx.h"
 #include "image.h"
 #include "sound.h"
@@ -275,7 +276,7 @@ static u32 remap_dpad(u32 pressed)
 
 static void books_dir_path(char *out, int out_sz)
 {
-    snprintf(out, out_sz, "%s/BOOKS", sys_ms_is_ef() ? "ef0:" : "ms0:");
+    snprintf(out, out_sz, "%s/BOOKS", g_root);
 }
 
 static void pos_file_path(char *out, int out_sz)
@@ -429,6 +430,8 @@ static void load_prefs_and_positions(BookEntry *books, int nbooks)
 
 static void save_prefs_and_positions(const BookEntry *books, int nbooks)
 {
+    if (nbooks <= 0)
+        return;
     char path[96];
     pos_file_path(path, sizeof(path));
     SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0666);
@@ -532,7 +535,7 @@ static int load_book(const BookEntry *b)
         total += got;
     }
     sceIoClose(fd);
-    if (total <= 0) {
+    if (total != (int)sz) {
         free_book();
         return 0;
     }
@@ -600,13 +603,26 @@ static int wrap_one_line(int start, int line_end, float size, int bold, float ma
             cur++;
             continue;
         }
-        /* Read one UTF-8 character */
+        /* Read one UTF-8 character; fall back to 1 byte on invalid/truncated Latin-1 sequences
+         * so word-wrapping never deadlocks on a blank page. */
         int clen = 1;
         u8 ub = (u8)ch;
         if ((ub & 0xE0) == 0xC0) clen = 2;
         else if ((ub & 0xF0) == 0xE0) clen = 3;
         else if ((ub & 0xF8) == 0xF0) clen = 4;
-        if (cur + clen > line_end || len + clen >= out_sz - 1)
+        if (clen > 1) {
+            if (cur + clen > line_end) {
+                clen = 1;
+            } else {
+                for (int k = 1; k < clen; k++) {
+                    if (((u8)s_text[cur + k] & 0xC0) != 0x80) {
+                        clen = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (len + clen >= out_sz - 1)
             break;
 
         if (ch == ' ' || ch == '\t') {
@@ -767,6 +783,7 @@ static void layout_page(int start_off)
     }
 
     s_page_end = pos;
+    skip_spaces_and_blank_lines(&s_page_end);
 }
 
 static int find_prev_fallback(int cur_off)
@@ -1202,7 +1219,7 @@ static void draw_picker(const BookEntry *books, int nbooks, int sel, int scroll)
     if (nbooks == 0) {
         r_text(vw / 2.0f, v_h() * 0.46f, 0.68f, 1, th->heading, ALIGN_CENTER, "No books found");
         r_text(vw / 2.0f, v_h() * 0.46f + 22.0f, 0.50f, 0, th->dim, ALIGN_CENTER,
-               "Put .txt or .epub in ms0:/BOOKS");
+               "Put .txt books in BOOKS/");
     } else {
         const int cols = picker_cols();
         const int rows = picker_rows();
@@ -1260,6 +1277,14 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
     u32 old = ~0u;
 
     while (*running) {
+        if (sys_power_sleeping() || sys_power_resumed()) {
+            book->saved_off = s_cur_off;
+            save_prefs_and_positions(all_books, nbooks);
+            sys_wait_resume(running);
+            old = ~0u;
+            dirty = 2;
+            continue;
+        }
         u64 now = sceKernelGetSystemTimeWide();
 
         /* Update minute clock once per minute while idle */
@@ -1281,9 +1306,10 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
 
         SceCtrlData pad;
         sceCtrlPeekBufferPositive(&pad, 1);
-        u32 raw = (pad.Buttons & ~PSP_CTRL_HOME) | sys_home_buttons();
+        u32 home_btn = g_control_center ? sys_home_buttons() : (sys_home_release(), 0u);
+        u32 raw = (pad.Buttons & ~PSP_CTRL_HOME) | home_btn;
         u32 b = testrun_buttons(raw);
-        u32 pressed = remap_dpad(b & ~old);
+        u32 pressed = remap_dpad((b & ~old) & ~PSP_CTRL_HOLD);
         old = b;
 
         if (pressed) {
@@ -1406,6 +1432,19 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
     free_book();
 }
 
+static void clamp_picker_scroll(int sel, int *scroll)
+{
+    const int cols = picker_cols();
+    const int rows = picker_rows();
+    int row = sel / cols;
+    if (row < *scroll)
+        *scroll = row;
+    if (row >= *scroll + rows)
+        *scroll = row - rows + 1;
+    if (*scroll < 0)
+        *scroll = 0;
+}
+
 void books_run(volatile int *running)
 {
     int nbooks = scan_books(s_books, MAX_BOOKS);
@@ -1427,22 +1466,28 @@ void books_run(volatile int *running)
     }
     int sel = open_idx >= 0 ? open_idx : 0, scroll = 0, dirty = 2;
     if (open_idx >= 0) {
-        int row = sel / picker_cols();
-        int rows = picker_rows();
-        if (row >= rows)
-            scroll = row - rows + 1;
+        clamp_picker_scroll(sel, &scroll);
         read_book_loop(&s_books[open_idx], s_books, nbooks, running);
+        clamp_picker_scroll(sel, &scroll);
     }
     u32 old = ~0u;
     u64 last_input = sceKernelGetSystemTimeWide();
 
     while (*running) {
+        if (sys_power_sleeping() || sys_power_resumed()) {
+            save_prefs_and_positions(s_books, nbooks);
+            sys_wait_resume(running);
+            old = ~0u;
+            dirty = 2;
+            continue;
+        }
         u64 now = sceKernelGetSystemTimeWide();
         SceCtrlData pad;
         sceCtrlPeekBufferPositive(&pad, 1);
-        u32 raw = (pad.Buttons & ~PSP_CTRL_HOME) | sys_home_buttons();
+        u32 home_btn = g_control_center ? sys_home_buttons() : (sys_home_release(), 0u);
+        u32 raw = (pad.Buttons & ~PSP_CTRL_HOME) | home_btn;
         u32 b = testrun_buttons(raw);
-        u32 pressed = remap_dpad(b & ~old);
+        u32 pressed = remap_dpad((b & ~old) & ~PSP_CTRL_HOLD);
         old = b;
 
         if (pressed) {
@@ -1457,10 +1502,10 @@ void books_run(volatile int *running)
                 sound_play(SND_TOGGLE);
             } else if (nbooks > 0 && (pressed & PSP_CTRL_START)) {
                 s_rot = (s_rot + 1) % 3;
+                clamp_picker_scroll(sel, &scroll);
                 sound_play(SND_TOGGLE);
             } else if (nbooks > 0) {
                 const int cols = picker_cols();
-                const int rows = picker_rows();
                 if (pressed & PSP_CTRL_LEFT) {
                     if (sel > 0) { sel--; sound_play(SND_MOVE); }
                 } else if (pressed & PSP_CTRL_RIGHT) {
@@ -1472,15 +1517,13 @@ void books_run(volatile int *running)
                 } else if (pressed & PSP_CTRL_CROSS) {
                     sound_play(SND_SELECT);
                     read_book_loop(&s_books[sel], s_books, nbooks, running);
+                    clamp_picker_scroll(sel, &scroll);
                     old = ~0u;
                     last_input = sceKernelGetSystemTimeWide();
                     dirty = 2;
                     continue;
                 }
-                int row = sel / cols;
-                if (row < scroll) scroll = row;
-                if (row >= scroll + rows) scroll = row - rows + 1;
-                if (scroll < 0) scroll = 0;
+                clamp_picker_scroll(sel, &scroll);
             }
         }
 
@@ -1496,6 +1539,7 @@ void books_run(volatile int *running)
         }
     }
 
+    sys_home_release();
     free_book_covers();
     save_prefs_and_positions(s_books, nbooks);
 }

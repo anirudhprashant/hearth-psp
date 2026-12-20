@@ -294,6 +294,19 @@ static int audio_thread(SceSize args, void *argp)
     return 0;
 }
 
+static void release_channel(void)
+{
+    if (s_channel < 0)
+        return;
+    for (int i = 0; i < 20; i++) {
+        int rr = sceAudioChRelease(s_channel);
+        if (rr >= 0 || (u32)rr == 0x80260008U)
+            break;
+        sceKernelDelayThread(5000);
+    }
+    s_channel = -1;
+}
+
 void sound_init(void)
 {
     s_channel = sceAudioChReserve(PSP_AUDIO_NEXT_CHANNEL, BLOCK, PSP_AUDIO_FORMAT_STEREO);
@@ -302,8 +315,15 @@ void sound_init(void)
     s_quit = 0;
     memset(s_voices, 0, sizeof(s_voices));
     s_thread = sceKernelCreateThread("psp5_audio", audio_thread, 0x12, 0x4000, PSP_THREAD_ATTR_USER, NULL);
-    if (s_thread >= 0)
-        sceKernelStartThread(s_thread, 0, NULL);
+    if (s_thread < 0) {
+        release_channel();
+        return;
+    }
+    if (sceKernelStartThread(s_thread, 0, NULL) < 0) {
+        sceKernelDeleteThread(s_thread);
+        s_thread = -1;
+        release_channel();
+    }
 }
 
 void sound_term(void)
@@ -314,15 +334,15 @@ void sound_term(void)
         sceKernelDeleteThread(s_thread);
         s_thread = -1;
     }
-    if (s_channel >= 0) {
-        sceAudioChRelease(s_channel);
-        s_channel = -1;
-    }
+    release_channel();
     for (int i = 0; i < SND_COUNT; i++) {
         free(s_samples[i].data);
         s_samples[i].data = NULL;
     }
     s_built = 0;
+    s_boot_req = 0;
+    s_fade = 0;
+    s_skip_boot = 0;
 }
 
 void sound_play(SoundId id)

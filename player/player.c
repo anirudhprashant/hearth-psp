@@ -1442,6 +1442,7 @@ int main(int argc, char *argv[])
     int paused = 0;
     int needRedraw = 1;
     u64 pauseIdleUs = 0;
+    u64 suspLastUs = 0, suspAwakeUs = 0;
     int screenOffSec = load_screenoff_sec();
 #ifdef PLAYER_TEST
     if (g_tscreenoff_s > 0)
@@ -1459,8 +1460,24 @@ int main(int argc, char *argv[])
 
     while (g_running) {
         if (g_suspending) {
-            sceKernelDelayThread(50000);
-            continue;
+            u64 snow = sceKernelGetSystemTimeWide();
+            if (suspLastUs > 0 && snow > suspLastUs) {
+                u64 dt = snow - suspLastUs;
+                suspAwakeUs += (dt < 100000ULL) ? dt : 100000ULL;
+            }
+            suspLastUs = snow;
+            if (suspAwakeUs >= 3500000ULL) {
+                g_suspending = 0;
+                g_resumed = 1;
+                suspLastUs = 0;
+                suspAwakeUs = 0;
+            } else {
+                sceKernelDelayThread(50000);
+                continue;
+            }
+        } else {
+            suspLastUs = 0;
+            suspAwakeUs = 0;
         }
         if (g_resumed) {
             g_resumed = 0;
@@ -1518,7 +1535,8 @@ int main(int argc, char *argv[])
 #endif
 
         if (screenOff != 0) {
-            int stickMoved = (pad.Lx < 60 || pad.Lx > 196 || pad.Ly < 60 || pad.Ly > 196);
+            int stickMoved = !(pad.Buttons & PSP_CTRL_HOLD) &&
+                             (pad.Lx < 40 || pad.Lx > 215 || pad.Ly < 40 || pad.Ly > 215);
             u32 nonHold = pressed & ~PSP_CTRL_HOLD;
             if (nonHold || stickMoved) {
                 if (screenOff == 1)

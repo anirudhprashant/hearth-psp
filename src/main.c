@@ -52,8 +52,8 @@ PSP_HEAP_SIZE_KB(-7168);
 static volatile int s_running = 1;
 static int s_safe;     /* felsäker start: ingen startskärm, musik eller UMD, cachen tömd */
 static int s_start_ok; /* starten är klar och startskyddet borttaget */
-static volatile int s_sleeping; /* PSP:n går in i viloläge – skärmen hålls svart */
-static volatile int s_resumed;  /* PSP:n har vaknat klart – visa startskärmen */
+static int s_dark;     /* 1 = skärm släckt (ARK), 2 = svart bild */
+static int s_app_active;
 static char s_self[256];
 static char s_list_cache[256];
 static char s_pending_music[256]; /* MP3 som öppnades i filhanteraren */
@@ -68,10 +68,10 @@ static int exit_callback(int arg1, int arg2, void *common)
 static int power_callback(int unknown, int flags, void *common)
 {
     if (flags & PSP_POWER_CB_RESUME_COMPLETE)
-        s_resumed = 1;
+        sys_power_set_resumed(1);
     else if (flags & PSP_POWER_CB_SUSPENDING) {
         sys_home_release(); /* som gpSP: HOME-dialogen på under viloläget, menyn stänger av den igen */
-        s_sleeping = 1;
+        sys_power_set_sleeping(1);
     }
     return 0;
 }
@@ -82,7 +82,13 @@ static int callback_thread(SceSize args, void *argp)
     sceKernelRegisterExitCallback(cb);
     int pcb = sceKernelCreateCallback("Power Callback", power_callback, NULL);
     scePowerRegisterCallback(-1, pcb);
-    sceKernelSleepThreadCB();
+    while (s_running)
+        sceKernelDelayThreadCB(200000);
+    /* Force exit if main thread ever gets stuck during HOME->Quit ("Please wait..."). */
+    for (int i = 0; i < 20; i++)
+        sceKernelDelayThread(100000);
+    sys_display(1);
+    sceKernelExitGame();
     return 0;
 }
 
@@ -191,54 +197,46 @@ static void app_start(EntryList *list, Ui *ui, int boot)
         s_pending_music[0] = 0;
         ui->tab = TAB_MUSIC;
     }
+    s_app_active = 1;
 }
 
-/* Viloläge med sidoknappen: när PSP:n somnar ritas skärmen svart, så att det är
- * svart som syns när den vaknar (inte menyn). Svart tills PSP:n har vaknat klart,
- * sedan startskärmen. Musiken pausas under tiden. */
-#define WAKE_TIMEOUT 4.0f /* sekunder vaken utan "vaknat klart" – visa startskärmen ändå */
-
-static void sleep_and_wake(Ui *ui, int in_settings)
+/* Viloläge med sidoknappen: när PSP:n somnar pausas musik och förhandsvisning, och GU:n
+ * vilar tills PSP:n har vaknat klart och minneskortet monterats om. */
+static void sleep_and_wake(Ui *ui, int in_settings, int show_boot, int was_dark)
 {
     int music = music_state() == MUSIC_PLAYING;
     if (music)
         music_toggle_pause();
-    sound_prepare_boot(); /* startljudet frigjordes efter förra startskärmen */
+    if (show_boot)
+        sound_prepare_boot(); /* startljudet frigjordes efter förra startskärmen */
     preview_pause(1);
 
-    /* Svart i båda bildbuffertarna, sedan vilar psp5 utan att rita: grafikkretsen ska
-     * inte arbeta medan PSP:n somnar och vaknar. Har vi inte sett PSP:n somna (t.ex.
-     * viloläge från inställningarna) blir det direkt startskärm. */
-    if (s_sleeping) {
+    /* Draw black only when display is currently lit so we never flash backlight ON before sleep. */
+    if (sys_power_sleeping() && was_dark != 1) {
         for (int i = 0; i < 2; i++) {
             gfx_begin(RGBA(0, 0, 0, 255));
             gfx_end();
         }
     }
-    u64 last = sceKernelGetSystemTimeWide();
-    float awake = 0; /* systemtiden står still medan PSP:n sover */
-    while (s_sleeping && s_running && !s_resumed && awake < WAKE_TIMEOUT) {
-        sceKernelDelayThread(20000);
-        u64 now = sceKernelGetSystemTimeWide();
-        float dt = (now - last) / 1000000.0f;
-        last = now;
-        awake += dt < 0.1f ? dt : 0.1f;
-        testrun_buttons(0); /* testbygget: skriptet går vidare */
-        if (testrun_take_resume())
-            s_resumed = 1;
-    }
-    s_sleeping = s_resumed = 0;
+    sys_wait_resume(&s_running);
+    if (was_dark == 1)
+        sys_display(1);
 
-    boot_run(&s_running);
-    if (music)
+    if (show_boot && s_running) {
+        boot_run(&s_running);
+        ui_replay_intro(ui);
+    }
+    if (music && s_running)
         music_toggle_pause();
-    ui_replay_intro(ui);
     preview_pause(in_settings); /* i inställningarna förblir den pausad */
 }
 
 /* Frigör allt i omvänd ordning – inför spelstart, USB-läge eller avslut. */
 static void app_stop(EntryList *list, Ui *ui)
 {
+    if (!s_app_active)
+        return;
+    s_app_active = 0;
     sys_home_release(); /* spelet, XMB och USB-läget ska ha systemets HOME-dialog */
     umd_stop();
     loader_stop(); /* före music_term: laddaren läser musiklistan (omslagen) */
@@ -301,15 +299,19 @@ static void read_pad(UiInput *in, u32 *old, int home)
             music_toggle_pause();
         else if (music_current() >= 0)
             music_play(music_current());
+        else if (music_count() > 0)
+            music_play(0);
     }
     if (hprm_pressed & PSP_HPRM_FORWARD)
         music_next();
     if (hprm_pressed & PSP_HPRM_BACK)
         music_prev();
     /* ♪ (NOTE) eller L + R + START tar en skärmbild (PNG) i ms0:/PICTURE/PSP5 – inte i USB-läget,
-     * där datorn äger minnet och en skrivning från PSP:n kan förstöra FAT (issue #40) */
+     * där datorn äger minnet och en skrivning från PSP:n kan förstöra FAT (issue #40), och inte när
+     * skärmen är släckt. */
     u32 combo = PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER | PSP_CTRL_START;
-    if (!s_usb_mode && ((in->pressed & PSP_CTRL_NOTE) || ((pad.Buttons & combo) == combo && (*old & combo) != combo))) {
+    if (!s_usb_mode && !s_dark &&
+        ((in->pressed & PSP_CTRL_NOTE) || ((pad.Buttons & combo) == combo && (*old & combo) != combo))) {
         osd_request_screenshot();
         in->pressed &= ~(PSP_CTRL_NOTE | combo);
     }
@@ -328,8 +330,15 @@ static void usb_mode(void)
     }
     u32 old = ~0u; /* ignorera knappen som startade läget (✕ eller ○), issue #10 */
     float t = 0;
+    int last_tick = -1;
     s_usb_mode = 1;
     while (s_running) {
+        if (sys_power_sleeping())
+            break; /* Stop USB storage cleanly before suspend completes. */
+        if ((int)t != last_tick) {
+            last_tick = (int)t;
+            scePowerTick(PSP_POWER_TICK_ALL);
+        }
         UiInput in;
         read_pad(&in, &old, 0);
         if (in.pressed & (PSP_CTRL_CIRCLE | PSP_CTRL_CROSS))
@@ -358,7 +367,8 @@ static void usb_mode(void)
     }
     s_usb_mode = 0;
     sys_usb_stop();
-    s_sleeping = s_resumed = 0; /* viloläge under USB-läget: ingen startskärm efteråt */
+    if (sys_power_sleeping() || sys_power_resumed())
+        sys_wait_resume(&s_running);
     font_term();
     gfx_term();
 }
@@ -369,10 +379,17 @@ static void files_mode(void)
     gfx_init();
     font_init(lang_needs_cjk());
     sound_init();
+    files_set_running(&s_running);
     files_open();
     u32 old = ~0u; /* ignorera knappen som öppnade den (✕ eller ○) */
     u64 last = sceKernelGetSystemTimeWide();
     while (s_running) {
+        if (sys_power_sleeping() || sys_power_resumed()) {
+            sys_wait_resume(&s_running);
+            old = ~0u;
+            last = sceKernelGetSystemTimeWide();
+            continue;
+        }
         UiInput in;
         read_pad(&in, &old, 0);
         u64 now = sceKernelGetSystemTimeWide();
@@ -386,8 +403,9 @@ static void files_mode(void)
         files_draw();
     }
     files_close();
+    files_set_running(NULL);
     sound_term();
-    s_sleeping = s_resumed = 0;
+    sys_power_clear();
     font_term();
     gfx_term();
 }
@@ -400,7 +418,7 @@ static void books_mode(void)
     sound_init();
     books_run(&s_running);
     sound_term();
-    s_sleeping = s_resumed = 0;
+    sys_power_clear();
     font_term();
     gfx_term();
 }
@@ -447,7 +465,9 @@ static int run_action(int action, EntryList *list, Ui *ui)
         sys_suspend();
         return 0;
     case SA_CAMPFIRE:
+        preview_pause(1);
         campfire_run(&s_running);
+        preview_pause(0);
         return 0;
     case SA_BOOKS:
         app_stop(list, ui);
@@ -465,11 +485,13 @@ static int run_action(int action, EntryList *list, Ui *ui)
         char play_path[64];
         snprintf(play_path, sizeof(play_path), "%s/play.txt", DATA_DIR);
         SceUID fd = sceIoOpen(play_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0666);
-        if (fd >= 0) {
-            sceIoWrite(fd, ui->umd_video_path, strlen(ui->umd_video_path));
-            sceIoWrite(fd, "\n", 1);
-            sceIoClose(fd);
+        if (fd < 0) {
+            ui_toast(ui, L(S_VIDEO_FAILED));
+            return 0;
         }
+        sceIoWrite(fd, ui->umd_video_path, strlen(ui->umd_video_path));
+        sceIoWrite(fd, "\n", 1);
+        sceIoClose(fd);
         int st_post = sceIoGetstat(e.path, &st);
         if (st_post < 0) {
             /* Liten diagnoslogg utanför PSP5 så nästa test visar vad som hände */
@@ -496,6 +518,8 @@ static int run_action(int action, EntryList *list, Ui *ui)
         app_stop(list, ui);
         start_confirmed();
         set_ingame_mark();
+        sceIoSync(g_root, 0);
+        sceKernelDelayThread(50000);
         launch_entry(&e);
         sceIoRemove(INGAME_MARK);
         return 1;
@@ -589,34 +613,36 @@ int main(int argc, char *argv[])
     sound_dump("ms0:/PSP5/shots/sounds"); /* testbygge: ljuden som WAV */
 #endif
 
-    s_sleeping = s_resumed = 0; /* viloläge under startskärmen räknas inte */
+    sys_power_clear(); /* viloläge under startskärmen räknas inte */
     int in_settings = 0;
     unsigned char hide_dupes = 0, all_games = 0, show_hidden = 0; /* hur flikarna byggdes när inställningarna öppnades */
     u32 old = 0;
     float up = 0; /* sekunder i menyn – för startskyddet */
     float idle = 0; /* sekunder utan knapptryck – för skärm av och viloläge */
     int dark = 0;   /* skärmen är släckt: 1 = av (ARK), 2 = bara svart bild */
+    int wake_guard = 0;
+    int last_music_tick = -1;
     u64 last = sceKernelGetSystemTimeWide();
     while (s_running) {
         if (testrun_take_sleep())
-            s_sleeping = 1;
+            sys_power_set_sleeping(1);
         if (testrun_take_resume())
-            s_resumed = 1;
-        if (s_sleeping || s_resumed) {
-            if (dark == 1) /* somnade med släckt skärm: vakna med den tänd */
-                sys_display(1);
+            sys_power_set_resumed(1);
+        if (sys_power_sleeping() || sys_power_resumed()) {
+            int was_dark = dark;
+            int show_boot = (g_boot_anim && ui.launch < 0 && !s_safe);
             dark = 0;
+            s_dark = 0;
             idle = 0;
-            if (g_boot_anim && ui.launch < 0 && !s_safe) {
-                sleep_and_wake(&ui, in_settings);
-                old = ~0u; /* knappen som hoppade över startskärmen räknas inte */
-                last = sceKernelGetSystemTimeWide();
-            } else {
-                s_sleeping = s_resumed = 0;
-            }
+            wake_guard = 0;
+            sleep_and_wake(&ui, in_settings, show_boot, was_dark);
+            old = ~0u; /* knappen som hoppade över startskärmen räknas inte */
+            last = sceKernelGetSystemTimeWide();
         }
         UiInput in;
-        read_pad(&in, &old, g_control_center);
+        /* When LCD is physically disabled (dark == 1), intercept HOME even if Control Center is
+         * off so Sony's Quit overlay never opens invisibly on a black screen. */
+        read_pad(&in, &old, (dark == 1 && sys_has_ark()) ? 1 : g_control_center);
 
         u64 now = sceKernelGetSystemTimeWide();
         float dt = (now - last) / 1000000.0f;
@@ -630,35 +656,64 @@ int main(int argc, char *argv[])
                 start_confirmed(); /* menyn och musiklistan fungerar */
         }
 
+        /* Keep PSP firmware Auto-Sleep from suspending pocket music playback. */
+        if (music_state() == MUSIC_PLAYING) {
+            int sec = (int)(now / 1000000ULL);
+            if (sec != last_music_tick) {
+                last_music_tick = sec;
+                scePowerTick(PSP_POWER_TICK_SUSPEND);
+            }
+        }
+
         /* skärm av och viloläge efter en stund utan knapptryck (Inställningar → Ström och USB).
          * Musiken spelar vidare med släckt skärm, och medan den spelar somnar PSP:n inte. */
         static const short SCREEN_OFF_S[] = { 0, 60, 180, 300, 600 }, SLEEP_S[] = { 0, 300, 600, 900, 1800 };
-        int active = (in.held & ~PSP_CTRL_HOLD) || in.lx < 60 || in.lx > 196 || in.ly < 60 || in.ly > 196;
+        int stick_active = !(in.held & PSP_CTRL_HOLD) && (in.lx < 40 || in.lx > 215 || in.ly < 40 || in.ly > 215);
+        int active = (in.held & ~PSP_CTRL_HOLD) || stick_active;
         idle = active ? 0 : idle + dt;
         if (dark && active) { /* knappen som tände skärmen gör inget annat */
             if (dark == 1)
                 sys_display(1);
             dark = 0;
+            s_dark = 0;
+            preview_pause(in_settings);
+            wake_guard = 1;
+            old = in.held;
             continue;
+        }
+        if (wake_guard) {
+            if (active) {
+                if (dark == 2) {
+                    gfx_begin(RGBA(0, 0, 0, 255));
+                    gfx_end();
+                } else {
+                    sceKernelDelayThread(16000);
+                }
+                continue;
+            }
+            wake_guard = 0;
         }
         int on_power = scePowerIsPowerOnline() > 0 || scePowerIsBatteryCharging() > 0;
         float campfire_idle = g_screen_off ? SCREEN_OFF_S[g_screen_off] : 45.0f;
         if (!dark && !in_settings && !s_safe && on_power && idle >= campfire_idle) {
+            preview_pause(1);
             campfire_run(&s_running);
+            preview_pause(0);
             ui_replay_intro(&ui);
             idle = 0;
             old = ~0u;
             last = sceKernelGetSystemTimeWide();
             continue;
         }
-        if (!dark && g_screen_off && idle >= SCREEN_OFF_S[g_screen_off])
+        if (!dark && g_screen_off && idle >= SCREEN_OFF_S[g_screen_off]) {
+            preview_pause(1);
             dark = sys_display(0) ? 1 : 2;
+            s_dark = dark;
+        }
         if (g_auto_sleep && idle >= SLEEP_S[g_auto_sleep] && music_state() != MUSIC_PLAYING) {
-            if (dark == 1)
-                sys_display(1);
-            dark = 0;
+            /* Keep dark == 1 until wake so backlight does not flash on before suspend. */
             idle = 0;
-            sys_suspend(); /* när PSP:n vaknar visas startskärmen som vanligt */
+            sys_suspend(); /* sleep_and_wake tar över vid suspend/wake */
             continue;
         }
         if (dark) {
@@ -692,7 +747,7 @@ int main(int argc, char *argv[])
                 }
             } else if (action != SA_NONE) {
                 settings_commit();
-                if (run_action(action, &list, &ui)) {
+                if (run_action(action, &list, &ui) && s_running) {
                     app_start(&list, &ui, 0);
                     in_settings = 0;
                     preview_pause(0);
@@ -729,7 +784,7 @@ int main(int argc, char *argv[])
             continue;
         }
         if (action == UI_ACTION) { /* Control Center: viloläge, USB, filer, XMB, omstart, stäng av */
-            if (run_action(ui.cc_action, &list, &ui))
+            if (run_action(ui.cc_action, &list, &ui) && s_running)
                 app_start(&list, &ui, 0);
             if (ui.cc_action == SA_CAMPFIRE) {
                 ui_replay_intro(&ui);
@@ -740,7 +795,7 @@ int main(int argc, char *argv[])
             }
             /* viloläge: skärmen har tonats till svart – håll den svart tills PSP:n somnar,
              * annars syns menyn en kort stund innan (sleep_and_wake tar sedan över) */
-            for (int k = 0; ui.cc_action == SA_SUSPEND && k < 120 && !s_sleeping && s_running; k++) {
+            for (int k = 0; ui.cc_action == SA_SUSPEND && k < 120 && !sys_power_sleeping() && s_running; k++) {
                 gfx_begin(RGBA(0, 0, 0, 255));
                 gfx_end();
             }
@@ -764,6 +819,9 @@ int main(int argc, char *argv[])
     }
 
     /* HOME → Avsluta: till XMB (även när psp5 är ARK:s launcher) */
+    if (dark == 1)
+        sys_display(1);
+    dark = s_dark = 0;
     if (in_settings)
         settings_commit();
     app_stop(&list, &ui);

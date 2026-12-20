@@ -51,6 +51,15 @@ u32 sys_home_buttons(void);
 void sys_home_release(void);
 /* Släcker (0) eller tänder (1) skärmen. 0 = går inte (ingen ARK). */
 int sys_display(int on);
+
+/* Delad vilolägestillstånd (main, campfire, books, files) så att alla lägen pausar GU
+ * under suspend och väntar på att minneskortet monterats om vid uppvaknande. */
+void sys_power_set_sleeping(int v);
+int sys_power_sleeping(void);
+void sys_power_set_resumed(int v);
+int sys_power_resumed(void);
+void sys_power_clear(void);
+void sys_wait_resume(volatile int *running);
 /* Skärmens ljusstyrka 1–4 (som skärmknappen och XMB), -1 = går inte att läsa (ingen ARK). */
 int sys_brightness(void);
 /* Ställer in nivå 1–4 och returnerar den nivå som sedan gäller (systemet kan neka en nivå),

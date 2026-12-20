@@ -20,6 +20,7 @@
 #include "system.h"
 #include "launch.h"
 #include "arkcfg.h"
+#include "testrun.h"
 
 #define USBSTOR_EF_DRIVERNAME "USBStorEFlash_Driver"
 /* finns när launcherläget är pausat för att psp5 gick till XMB */
@@ -425,32 +426,37 @@ int sys_usb_start(void)
  * 0x0240D81E kräver kärnläge, så det anropas via kuKernelCall. */
 static void ms_reinsert(void)
 {
-    if (!s_ms_is_ef)
-        sceIoSync("ms0:", 0);
     usb_log("fatms reinsert (user) %08X", sceIoDevctl("fatms0:", 0x0240D81E, NULL, 0, NULL, 0));
-    if (!s_has_ark)
-        return;
-    void *fn = (void *)sctrlHENFindFunction("sceIOFileManager", "IoFileMgrForUser", 0x54F5FB11);
-    if (!fn) {
-        usb_log("devctl kernel fn missing");
-        return;
+    if (s_has_ark) {
+        void *fn = (void *)sctrlHENFindFunction("sceIOFileManager", "IoFileMgrForUser", 0x54F5FB11);
+        if (!fn) {
+            usb_log("devctl kernel fn missing");
+        } else {
+            static const char *devs[] = { "fatms0:", "ms0:", "mscmhc0:" };
+            for (unsigned i = 0; i < sizeof(devs) / sizeof(devs[0]); i++) {
+                KernelCallArg a;
+                memset(&a, 0, sizeof(a));
+                a.arg1 = (u32)devs[i];
+                a.arg2 = 0x0240D81E;
+                int r = kuKernelCall(fn, &a);
+                usb_log("kdevctl %s -> %08X %08X", devs[i], r, a.ret1);
+            }
+            if (s_model == 4) {
+                KernelCallArg a;
+                memset(&a, 0, sizeof(a));
+                a.arg1 = (u32)"mscmhcemu0:";
+                a.arg2 = 0x0240D81E;
+                int r = kuKernelCall(fn, &a);
+                usb_log("kdevctl mscmhcemu0: -> %08X %08X", r, a.ret1);
+            }
+        }
     }
-    static const char *devs[] = { "fatms0:", "ms0:", "mscmhc0:" };
-    for (unsigned i = 0; i < sizeof(devs) / sizeof(devs[0]); i++) {
-        KernelCallArg a;
-        memset(&a, 0, sizeof(a));
-        a.arg1 = (u32)devs[i];
-        a.arg2 = 0x0240D81E;
-        int r = kuKernelCall(fn, &a);
-        usb_log("kdevctl %s -> %08X %08X", devs[i], r, a.ret1);
-    }
-    if (s_model == 4) {
-        KernelCallArg a;
-        memset(&a, 0, sizeof(a));
-        a.arg1 = (u32)"mscmhcemu0:";
-        a.arg2 = 0x0240D81E;
-        int r = kuKernelCall(fn, &a);
-        usb_log("kdevctl mscmhcemu0: -> %08X %08X", r, a.ret1);
+    /* Wait briefly for fatms0: async remount before writing usb.log or rescanning. */
+    SceIoStat st;
+    for (int i = 0; i < 10; i++) {
+        if (sceIoGetstat(g_data_dir, &st) >= 0)
+            break;
+        sceKernelDelayThread(50000);
     }
 }
 
@@ -495,6 +501,7 @@ int sys_usb_state(void)
         }
     } else {
         s_cable_since = 0;
+        s_usb_retried = 0;
     }
     return (st & PSP_USB_CONNECTION_ESTABLISHED) ? 2 : 1;
 }
@@ -536,8 +543,17 @@ static int s_light = -1;          /* ljusstyrkan innan skärmen släcktes */
 
 static void set_popup(int on)
 {
-    if (s_popup && kcall(s_popup, on, 0) >= 0)
-        s_popup_off = !on;
+    if (!s_popup)
+        return;
+    if (!on) {
+        /* Set flag before kernel call so power_callback racing on prio 0x11 always restores HOME. */
+        s_popup_off = 1;
+        if (kcall(s_popup, 0, 0) < 0)
+            s_popup_off = 0;
+    } else {
+        kcall(s_popup, 1, 0);
+        s_popup_off = 0;
+    }
 }
 
 /* Hänger sig psp5 med dialogen avstängd skulle HOME inte gå att använda – vakthunden slår på
@@ -603,18 +619,52 @@ int sys_display(int on)
     if (!s_disp_on || !s_disp_off)
         return 0;
     if (on) {
-        if (s_light_set && s_light >= 0)
+        if (s_light_set && s_light > 0)
             kcall(s_light_set, s_light, 0);
         kcall(s_disp_on, 0, 0);
     } else {
         int level = -1, unk = 0;
-        if (s_light_get && kcall(s_light_get, (u32)&level, (u32)&unk) >= 0 && level >= 0)
+        if (s_light_get && kcall(s_light_get, (u32)&level, (u32)&unk) >= 0 && level > 0)
             s_light = level;
-        if (s_light_set && s_light >= 0) /* bara om ljusstyrkan går att ställa tillbaka */
+        if (s_light_set && s_light > 0) /* bara om en ljusstyrka > 0 går att ställa tillbaka */
             kcall(s_light_set, 0, 0);
         kcall(s_disp_off, 0, 0);
     }
     return 1;
+}
+
+static volatile int s_power_sleeping;
+static volatile int s_power_resumed;
+
+void sys_power_set_sleeping(int v) { s_power_sleeping = v; }
+int sys_power_sleeping(void) { return s_power_sleeping; }
+void sys_power_set_resumed(int v) { s_power_resumed = v; }
+int sys_power_resumed(void) { return s_power_resumed; }
+void sys_power_clear(void) { s_power_sleeping = 0; s_power_resumed = 0; }
+
+void sys_wait_resume(volatile int *running)
+{
+    u64 last = sceKernelGetSystemTimeWide();
+    float awake = 0.0f;
+    while (s_power_sleeping && (!running || *running) && !s_power_resumed && awake < 4.0f) {
+        sceKernelDelayThread(20000);
+        u64 now = sceKernelGetSystemTimeWide();
+        float dt = (now - last) / 1000000.0f;
+        last = now;
+        awake += dt < 0.1f ? dt : 0.1f;
+        testrun_buttons(0);
+        if (testrun_take_resume())
+            s_power_resumed = 1;
+    }
+    s_power_sleeping = 0;
+    s_power_resumed = 0;
+    /* Wait up to 2.5s for Memory Stick remount after wake. */
+    SceIoStat st;
+    for (int i = 0; i < 25 && (!running || *running); i++) {
+        if (sceIoGetstat(g_data_dir, &st) >= 0)
+            break;
+        sceKernelDelayThread(100000);
+    }
 }
 
 /* --- Ljusstyrka (Control Center) ---

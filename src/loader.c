@@ -20,6 +20,7 @@ static SceUID s_thread = -1;
 static volatile int s_quit;
 static volatile int s_focus;
 static const LoaderView *volatile s_view;
+static volatile int s_view_busy;
 
 static volatile int s_bg_want = -1;
 static volatile int s_bg_done; /* 1 = s_bg_tex/s_bg_index väntar på att hämtas */
@@ -35,31 +36,40 @@ static volatile int s_cov_index = -1;
 
 static int load_icon_near(int range)
 {
-    const LoaderView *v = s_view; /* en ögonblicksbild – fliken kan bytas under tiden */
+    int pick = -1;
+    s_view_busy = 1;
+    const LoaderView *v = s_view;
     int focus = s_focus;
-    if (!v)
+    if (!v || !v->idx || !s_slots) {
+        s_view_busy = 0;
         return 0;
-    for (int d = 0; d <= range; d++) {
-        for (int sign = 0; sign < 2; sign++) {
+    }
+    for (int d = 0; d <= range && pick < 0; d++) {
+        for (int sign = 0; sign < 2 && pick < 0; sign++) {
             int p = sign ? focus - d : focus + d;
             if (p < 0 || p >= v->count)
                 continue;
             int i = v->idx[p];
-            if (i < 0 || i >= s_list->count)
-                return 0; /* shortcut: fliken byggdes om under tiden (ui_relist) – fångar inte allt, ett lås behövs om det syns krascher */
-            if (s_slots[i].state != SLOT_EMPTY)
-                continue;
-            s_slots[i].state = SLOT_LOADING;
-            u32 accent = 0;
-            Texture *t = art_load_icon(&s_list->items[i], &accent);
-            s_slots[i].tex = t;
-            s_slots[i].accent = accent;
-            s_slots[i].shown = 0;
-            s_slots[i].state = t ? SLOT_READY : SLOT_MISSING;
-            return 1;
+            if (i < 0 || i >= s_list->count) {
+                s_view_busy = 0;
+                return 0;
+            }
+            if (s_slots[i].state == SLOT_EMPTY) {
+                s_slots[i].state = SLOT_LOADING;
+                pick = i;
+            }
         }
     }
-    return 0;
+    s_view_busy = 0;
+    if (pick < 0)
+        return 0;
+    u32 accent = 0;
+    Texture *t = art_load_icon(&s_list->items[pick], &accent);
+    s_slots[pick].tex = t;
+    s_slots[pick].accent = accent;
+    s_slots[pick].shown = 0;
+    s_slots[pick].state = t ? SLOT_READY : SLOT_MISSING;
+    return 1;
 }
 
 static int load_bg(void)
@@ -153,6 +163,11 @@ void loader_stop(void)
 void loader_set_view(const LoaderView *view)
 {
     s_view = view;
+    if (!view) {
+        /* Wait for any in-flight v->idx[p] snapshot read to finish before caller frees/mutates. */
+        for (int k = 0; k < 50 && s_view_busy; k++)
+            sceKernelDelayThread(1000);
+    }
 }
 
 void loader_focus(int view_pos)

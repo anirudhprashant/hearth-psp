@@ -7,6 +7,7 @@
 #include <math.h>
 #include <stdio.h>
 #include "campfire.h"
+#include "config.h"
 #include "gfx.h"
 #include "art.h"
 #include "music.h"
@@ -34,9 +35,12 @@ static int day_of_week(int y, int m, int d)
 {
     /* Sakamoto's algorithm: 0 = Sun .. 6 = Sat */
     static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    if (m < 1 || m > 12)
+        return 0;
     if (m < 3)
         y--;
-    return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+    int wd = (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+    return wd < 0 ? wd + 7 : wd;
 }
 
 static void draw_frame(float t, float alpha, int dim_lv)
@@ -126,19 +130,37 @@ void campfire_run(volatile int *running)
     u64 start = sceKernelGetSystemTimeWide();
     int dim_lv = 2; /* default: cozy */
     int last_tick = -1;
+    int started_on_power = (scePowerIsPowerOnline() > 0 || scePowerIsBatteryCharging() > 0);
     float leave_at = -1;
     u32 old = ~0u; /* ignore button that opened Campfire */
 
     while (*running) {
+        if (sys_power_sleeping() || sys_power_resumed()) {
+            sys_wait_resume(running);
+            old = ~0u;
+            continue;
+        }
         float t = (sceKernelGetSystemTimeWide() - start) / 1000000.0f;
-        if ((int)t != last_tick) { /* keep display and console awake on the desk */
+        if ((int)t != last_tick) {
             last_tick = (int)t;
-            scePowerTick(PSP_POWER_TICK_ALL);
+            int on_power = (scePowerIsPowerOnline() > 0 || scePowerIsBatteryCharging() > 0);
+            if (on_power) {
+                scePowerTick(PSP_POWER_TICK_ALL);
+            } else if (started_on_power && leave_at < 0) {
+                /* Unplugged from charger: return cleanly to Hearth instead of draining battery. */
+                leave_at = t;
+            } else {
+                if (music_state() == MUSIC_PLAYING)
+                    scePowerTick(PSP_POWER_TICK_SUSPEND);
+                if (scePowerIsLowBattery() > 0 && leave_at < 0)
+                    leave_at = t;
+            }
         }
         SceCtrlData pad;
         sceCtrlPeekBufferPositive(&pad, 1);
-        u32 b = testrun_buttons((pad.Buttons & ~PSP_CTRL_HOME) | sys_home_buttons());
-        u32 pressed = b & ~old;
+        u32 home_btn = g_control_center ? sys_home_buttons() : (sys_home_release(), 0u);
+        u32 b = testrun_buttons((pad.Buttons & ~PSP_CTRL_HOME) | home_btn);
+        u32 pressed = (b & ~old) & ~PSP_CTRL_HOLD;
         old = b;
 
         if (leave_at < 0) {

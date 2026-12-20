@@ -6,6 +6,7 @@
 
 /* Filhanteraren (Inställningar → Ström och USB): bläddra på minneskortet (och internminnet
  * på PSP Go), kopiera, flytta, byt namn, radera och skapa mappar. Rör aldrig flash0. */
+void files_set_running(volatile int *running);
 void files_open(void);
 /* 1 = stäng filhanteraren */
 int files_update(const UiInput *in, float dt);

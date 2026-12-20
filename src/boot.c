@@ -142,7 +142,7 @@ void boot_run(volatile int *running)
         SceCtrlData pad;
         sceCtrlPeekBufferPositive(&pad, 1);
         u32 b = testrun_buttons(pad.Buttons);
-        if ((b & ~old) && skip_at < 0 && t > 0.3f) {
+        if (((b & ~old) & ~PSP_CTRL_HOLD) && skip_at < 0 && t > 0.3f) {
             skip_at = t;
             if (sound_started)
                 sound_fade_out();

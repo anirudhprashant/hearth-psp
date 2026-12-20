@@ -50,6 +50,7 @@ typedef struct {
 
 /* --- listan --- */
 static char s_path[MAX_PATH]; /* "" = enhetslistan, annars t.ex. "ms0:/PSP/GAME" */
+static volatile int *s_files_running;
 static FileEntry *s_items;
 static int s_count, s_sel, s_top;
 static float s_scroll, s_time, s_open;
@@ -575,6 +576,11 @@ static void to_utf8(const unsigned short *s, char *o, int n)
     o[k] = 0;
 }
 
+void files_set_running(volatile int *running)
+{
+    s_files_running = running;
+}
+
 static void osk_step(void)
 {
     switch (sceUtilityOskGetStatus()) {
@@ -618,7 +624,19 @@ static int osk_input(const char *desc, const char *init, char *out, int out_size
     if (sceUtilityOskInitStart(&params) < 0)
         return 0;
     s_osk_done = 0;
+    int shutting = 0;
     while (!s_osk_done) {
+        if (!shutting && s_files_running && !*s_files_running) {
+            shutting = 1;
+            if (sceUtilityOskGetStatus() == PSP_UTILITY_DIALOG_VISIBLE)
+                sceUtilityOskShutdownStart();
+            for (int k = 0; k < 60 && sceUtilityOskGetStatus() != PSP_UTILITY_DIALOG_NONE; k++) {
+                gfx_begin(RGBA(20, 20, 24, 255));
+                draw_scene();
+                gfx_end_with(osk_step);
+            }
+            return 0;
+        }
         gfx_begin(RGBA(20, 20, 24, 255));
         draw_scene();
         gfx_end_with(osk_step);

@@ -886,6 +886,7 @@ static int remap_index(int i, int removed_front, int added_front)
 
 void ui_relist(Ui *ui, int removed_front, int added_front)
 {
+    loader_set_view(NULL);
     int chosen[TAB_COUNT];
     int old_sel = ui->sel[ui->tab];
     if ((removed_front || added_front) && s_meta) { /* s_meta följer listans index */
@@ -1617,7 +1618,12 @@ static void update_music(Ui *ui, const UiInput *in, float dt)
         if (ui->music_full && playing) { /* helskärmsvyn: låten som spelas, inte den valda i listan */
             music_toggle_pause();
         } else if (ui->music_full) {
-            music_play(music_current() >= 0 ? music_current() : ui->music_sel);
+            if (music_current() >= 0)
+                music_play(music_current());
+            else if (ui->music_pl >= 0)
+                music_play_playlist(ui->music_pl, ui->music_sel);
+            else
+                music_play(ui->music_sel);
         } else if (ui->music_view == 1) { /* open selected mood playlist */
             if (np > 0 && ui->pl_sel >= 0 && ui->pl_sel < np) {
                 ui->music_pl = ui->pl_sel;
@@ -2317,6 +2323,7 @@ static void update_videos(Ui *ui, const UiInput *in, float dt)
 
     /* --- Level 1: Collections (folder cards) --- */
     if (use_folders && !ui->vid_folder[0]) {
+        ui->vid_thumb_for = -1;
         if (ui->vid_folder_sel >= nf)
             ui->vid_folder_sel = nf - 1;
         if (ui->intro >= 1 && (in->pressed & back_btn)) {
@@ -2605,6 +2612,7 @@ static void update_search(Ui *ui, const UiInput *in, float dt)
     static SearchHit hits[512];
     static int game_idx[512];
     static LoaderView hits_view; /* laddaren hämtar träffarnas ikoner, inte förra flikens */
+    loader_set_view(NULL);
     int n = collect_search(ui, hits, 512);
     int ng = 0;
     for (int i = 0; i < n; i++)
@@ -3103,8 +3111,12 @@ int ui_update(Ui *ui, const UiInput *in, float dt)
     }
     int move = ui->tab >= TAB_MUSIC || overlay || ui->roulette_left > 0 ? 0 : step_input(ui, in, dt, grid);
     /* "Pick For Me" roulette on Games carousel (Up button) */
+    static int stick_up_old;
+    int stick_up = !(in->held & PSP_CTRL_HOLD) && in->ly < 40;
+    int stick_up_edge = stick_up && !stick_up_old;
+    stick_up_old = stick_up;
     if (ui->tab == TAB_GAMES && !grid && ui->roulette_left > 0 && count >= 2) {
-        if (in->pressed && !overlay) {
+        if ((in->pressed & ~PSP_CTRL_HOLD) && !overlay) {
             /* any button cancels the spin and snaps straight to the picked game */
             *sel = ui->roulette_target % count;
             ui->roulette_left = 0;
@@ -3137,7 +3149,7 @@ int ui_update(Ui *ui, const UiInput *in, float dt)
             }
         }
     } else if (ui->tab == TAB_GAMES && !grid && !overlay && count >= 2 && ui->intro >= 1 && ui->launch < 0 &&
-               ((in->pressed & PSP_CTRL_UP) || in->ly < 40)) {
+               ((in->pressed & PSP_CTRL_UP) || stick_up_edge)) {
         u32 r = sceKernelGetSystemTimeLow();
         int target = (int)(r % (u32)count);
         if (target == *sel)
@@ -3213,9 +3225,10 @@ int ui_update(Ui *ui, const UiInput *in, float dt)
     /* spelets video och musik, som i XMB – eller vald video i Videospelaren (TAB_VIDEO) */
     int pv = -1;
     const Entry *pv_entry = NULL;
-    if (ui->tab == TAB_VIDEO && s_nvids > 0 && ui->vid_still >= 0.14f && !ui->cc_open) {
-        pv = VID_PREVIEW + ui->vid_sel;
-        pv_entry = &s_vids[ui->vid_sel].entry;
+    if (ui->tab == TAB_VIDEO && s_nvids > 0 && ui->vid_thumb_for >= 0 && ui->vid_thumb_for < s_nvids &&
+        ui->vid_still >= 0.14f && !ui->cc_open) {
+        pv = VID_PREVIEW + ui->vid_thumb_for;
+        pv_entry = &s_vids[ui->vid_thumb_for].entry;
     } else if (g_previews && (ui->tab == TAB_GAMES || ui->tab == TAB_APPS) && !overlay && ui->cat_anim <= 0 &&
                ui->cc_anim <= 0 && ui->intro >= 1 && ui->still >= PREVIEW_DELAY) {
         pv = ui_selected(ui);
