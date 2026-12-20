@@ -4,7 +4,7 @@
  * - Single-read RAM load (< 50 ms for typical books)
  * - Visible-page-only word wrapping via intraFont (< 0.5 ms per page turn)
  * - Instant chapter jump (## headings)
- * - 3 themes (Night, Sepia, Boreal) and 3 font sizes
+ * - 4 themes (Night, Sepia, Boreal, Paper) and 3 font sizes
  * - Persistent reading position, theme, and font size in <g_data_dir>/books.pos
  * - Battery saving: drops CPU to 66/33 MHz and stops redundant GU draws when idle
  */
@@ -64,7 +64,9 @@ typedef struct {
     u32 sel_bg;
 } ReaderTheme;
 
-static const ReaderTheme s_themes[3] = {
+#define THEME_COUNT 4
+
+static const ReaderTheme s_themes[THEME_COUNT] = {
     /* Night: calm OLED-style charcoal with warm off-white text */
     {
         "Night",
@@ -100,6 +102,18 @@ static const ReaderTheme s_themes[3] = {
         RGBA(146, 202, 178, 255),
         RGBA(15, 25, 28, 246),
         RGBA(30, 48, 50, 255),
+    },
+    /* Paper: warm daylight book-paper theme with deep charcoal ink */
+    {
+        "Paper",
+        RGBA(243, 237, 224, 255),
+        RGBA(31, 30, 27, 255),
+        RGBA(18, 17, 15, 255),
+        RGBA(110, 102, 90, 255),
+        RGBA(212, 203, 188, 255),
+        RGBA(34, 110, 96, 255),
+        RGBA(250, 246, 238, 248),
+        RGBA(226, 218, 202, 255),
     },
 };
 
@@ -153,10 +167,12 @@ static int picker_rows(void)
     return r < 1 ? 1 : r;
 }
 
+static int is_light_theme(void) { return s_theme_idx == 3; }
+
 static u32 reader_accent(void)
 {
-    if (s_theme_idx == 1)
-        return s_themes[1].accent;
+    if (s_theme_idx == 1 || s_theme_idx == 3)
+        return s_themes[s_theme_idx].accent;
     return theme_accent_cur();
 }
 
@@ -405,7 +421,7 @@ static void load_prefs_and_positions(BookEntry *books, int nbooks)
             *eq = 0;
             int val = atoi(eq + 1);
             if (strcmp(p, "__theme") == 0) {
-                if (val >= 0 && val < 3)
+                if (val >= 0 && val < THEME_COUNT)
                     s_theme_idx = val;
             } else if (strcmp(p, "__size") == 0) {
                 if (val >= 0 && val < 3)
@@ -908,7 +924,7 @@ static void draw_reader_frame(const BookEntry *book, int show_chapters, int chap
 
     /* Chapter Jump overlay (Triangle) */
     if (show_chapters) {
-        r_rect(0, 0, vw, vh, RGBA(0, 0, 0, 145));
+        r_rect(0, 0, vw, vh, is_light_theme() ? RGBA(28, 24, 18, 92) : RGBA(0, 0, 0, 145));
         float px = s_rot == 0 ? 38.0f : 16.0f;
         float py = s_rot == 0 ? 26.0f : 34.0f;
         float pw = vw - px * 2.0f;
@@ -1091,7 +1107,16 @@ static void draw_cover(const BookEntry *b, int idx, float x, float y, float w, f
     float fx = x, fy = by, fw = w - 4.5f, fh = h - 1.5f;
 
     /* Grounded contact shadow on shelf (deeper/softer when lifted) */
-    if (selected) {
+    if (is_light_theme()) {
+        if (selected) {
+            r_round_rect(x + 2.0f, y_orig + h - 4.0f, w + 4.0f, 8.0f, 3.0f, RGBA(44, 38, 28, 52));
+            r_round_rect(x + 5.0f, by + 6.0f, w + 1.0f, h, 3.0f, RGBA(44, 38, 28, 30));
+            r_ring(fx - 2.0f, fy - 2.0f, fw + 4.0f, fh + 4.0f, 4.0f, COLOR_ALPHA(ac, 175));
+        } else {
+            r_round_rect(x + 3.0f, y_orig + h - 2.5f, w + 2.0f, 5.5f, 2.5f, RGBA(44, 38, 28, 36));
+            r_round_rect(x + 2.5f, by + 2.5f, w, h - 1.0f, 2.5f, RGBA(44, 38, 28, 24));
+        }
+    } else if (selected) {
         r_round_rect(x + 2.0f, y_orig + h - 4.0f, w + 4.0f, 8.0f, 3.0f, RGBA(0, 0, 0, 120));
         r_round_rect(x + 5.0f, by + 6.0f, w + 1.0f, h, 3.0f, RGBA(0, 0, 0, 62));
         gfx_blend_add(1);
@@ -1178,7 +1203,7 @@ static void draw_cover(const BookEntry *b, int idx, float x, float y, float w, f
         int pct = (int)((float)b->saved_off / (float)b->size * 100.0f);
         if (pct > 100) pct = 100;
         if (pct > 0) {
-            r_rect(fx, y_orig + h + 4.5f, fw, 2.0f, RGBA(255, 255, 255, 34));
+            r_rect(fx, y_orig + h + 4.5f, fw, 2.0f, is_light_theme() ? th->rule : RGBA(255, 255, 255, 34));
             r_rect(fx, y_orig + h + 4.5f, fw * pct / 100.0f, 2.0f, ac);
         }
     } else if (selected) {
@@ -1389,7 +1414,7 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
                         sound_play(SND_TOGGLE);
                     }
                 } else if (pressed & PSP_CTRL_SQUARE) {
-                    s_theme_idx = (s_theme_idx + 1) % 3;
+                    s_theme_idx = (s_theme_idx + 1) % THEME_COUNT;
                     snprintf(toast, sizeof(toast), "Theme: %s", s_themes[s_theme_idx].name);
                     toast_until = now + 1200000ULL;
                     sound_play(SND_TOGGLE);
@@ -1498,7 +1523,7 @@ void books_run(volatile int *running)
                 sound_play(SND_BACK);
                 break;
             } else if (pressed & PSP_CTRL_SQUARE) {
-                s_theme_idx = (s_theme_idx + 1) % 3;
+                s_theme_idx = (s_theme_idx + 1) % THEME_COUNT;
                 sound_play(SND_TOGGLE);
             } else if (nbooks > 0 && (pressed & PSP_CTRL_START)) {
                 s_rot = (s_rot + 1) % 3;
