@@ -6,6 +6,29 @@ It adds a **dynamic time-of-day theme system**, a **standalone hardware-accelera
 
 ---
 
+## Screenshots
+
+![Hearth Home screen — Boreal evening wallpaper with dynamic Alpine Twilight Blue accent](docs/screenshots/home.png)
+
+| Books Shelf (3D Hardcovers) | Books Reader |
+|---|---|
+| ![Books library with 3D hardcover covers](docs/screenshots/books-shelf.png) | ![Books reader displaying Chapter 1](docs/screenshots/books-reader.png) |
+
+| Movies Grid | Hardware MP4 Player (`PLAYER.PBP`) |
+|---|---|
+| ![Movies poster grid](docs/screenshots/movies.png) | ![Standalone hardware MP4 player HUD](docs/screenshots/player.png) |
+
+| Settings | Cross-Media Search |
+|---|---|
+| ![Settings screen with dynamic accents](docs/screenshots/settings.png) | ![Cross-media search screen](docs/screenshots/search.png) |
+
+<p align="center">
+  <img src="docs/screenshots/books-portrait.png" alt="Books shelf rotated to Portrait mode" width="320"><br>
+  <em>Books library rotated to Portrait mode (<code>START</code>)</em>
+</p>
+
+---
+
 ## Highlights
 
 - **Time-of-day Boreal theme & dynamic accents**
