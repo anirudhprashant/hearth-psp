@@ -9,6 +9,7 @@
 #include <string.h>
 #include "sound.h"
 #include "config.h"
+#include "system.h"
 
 #define RATE 44100
 #define BLOCK 512 /* stereo-par per utmatning, ~12 ms */
@@ -50,23 +51,194 @@ static float noise(void)
     s_seed = s_seed * 1664525u + 1013904223u;
     return (int)(s_seed >> 9) / 4194304.0f - 1.0f;
 }
+static inline float minf_(float a, float b) { return a < b ? a : b; }
+static inline float maxf_(float a, float b) { return a > b ? a : b; }
+
+/* sinus via tabell – sinf är för långsam för de längre ljuden */
+#define SIN_N 2048
+static float s_sin[SIN_N + 1];
+#define SOUND_CACHE_MAGIC 0x31444E53u /* "SND1" */
+#define SOUND_CACHE_MAX_SEC 5
+static int read_full(SceUID fd, void *buf, int len)
+{
+    char *p = (char *)buf;
+    while (len > 0) {
+        int r = sceIoRead(fd, p, len);
+        if (r <= 0)
+            return 0;
+        p += r;
+        len -= r;
+    }
+    return 1;
+}
+static int write_full(SceUID fd, const void *buf, int len)
+{
+    const char *p = (const char *)buf;
+    while (len > 0) {
+        int w = sceIoWrite(fd, p, len);
+        if (w <= 0)
+            return 0;
+        p += w;
+        len -= w;
+    }
+    return 1;
+}
+static SceUID cache_open(void)
+{
+    char path[96];
+    snprintf(path, sizeof(path), "%s/sounds.bin", g_data_dir);
+    SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+    if (fd < 0)
+        return -1;
+    u32 hdr[2];
+    if (!read_full(fd, hdr, sizeof(hdr)) || hdr[0] != SOUND_CACHE_MAGIC || hdr[1] != SND_COUNT) {
+        sceIoClose(fd);
+        return -1;
+    }
+    return fd;
+}
+static int load_cached_sounds(void)
+{
+    SceUID fd = cache_open();
+    if (fd < 0)
+        return 0;
+    short *data[SND_COUNT];
+    int lens[SND_COUNT];
+    memset(data, 0, sizeof(data));
+    memset(lens, 0, sizeof(lens));
+    int ok = 1;
+    for (int i = 0; i < SND_COUNT && ok; i++) {
+        int len = 0;
+        if (!read_full(fd, &len, sizeof(len)) || len <= 0 || len > RATE * SOUND_CACHE_MAX_SEC) {
+            ok = 0;
+            break;
+        }
+        short *buf = (short *)malloc((size_t)len * sizeof(short));
+        if (!buf) {
+            ok = 0;
+            break;
+        }
+        if (!read_full(fd, buf, len * (int)sizeof(short))) {
+            free(buf);
+            ok = 0;
+            break;
+        }
+        data[i] = buf;
+        lens[i] = len;
+    }
+    sceIoClose(fd);
+    if (!ok) {
+        for (int i = 0; i < SND_COUNT; i++)
+            free(data[i]);
+        return 0;
+    }
+    for (int i = 0; i < SND_COUNT; i++) {
+        s_samples[i].data = data[i];
+        s_samples[i].len = lens[i];
+    }
+    s_built = 1;
+    return 1;
+}
+static short *load_cached_sound(SoundId id, int *len_out)
+{
+    SceUID fd = cache_open();
+    if (fd < 0)
+        return NULL;
+    int want = (int)id;
+    for (int i = 0; i < SND_COUNT; i++) {
+        int len = 0;
+        if (!read_full(fd, &len, sizeof(len)) || len <= 0 || len > RATE * SOUND_CACHE_MAX_SEC) {
+            sceIoClose(fd);
+            return NULL;
+        }
+        if (i == want) {
+            short *buf = (short *)malloc((size_t)len * sizeof(short));
+            if (!buf || !read_full(fd, buf, len * (int)sizeof(short))) {
+                free(buf);
+                sceIoClose(fd);
+                return NULL;
+            }
+            sceIoClose(fd);
+            *len_out = len;
+            return buf;
+        }
+        if (sceIoLseek32(fd, len * (int)sizeof(short), PSP_SEEK_CUR) < 0) {
+            sceIoClose(fd);
+            return NULL;
+        }
+    }
+    sceIoClose(fd);
+    return NULL;
+}
+
+static int s_cache_pending;
+static void save_cached_sounds(void)
+{
+    char path[96];
+    snprintf(path, sizeof(path), "%s/sounds.bin", g_data_dir);
+    SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd < 0)
+        return;
+    u32 hdr[2] = { SOUND_CACHE_MAGIC, SND_COUNT };
+    int ok = write_full(fd, hdr, sizeof(hdr));
+    for (int i = 0; ok && i < SND_COUNT; i++) {
+        int len = s_samples[i].len;
+        ok = len > 0 && s_samples[i].data &&
+             write_full(fd, &len, sizeof(len)) &&
+             write_full(fd, s_samples[i].data, len * (int)sizeof(short));
+    }
+    sceIoClose(fd);
+    if (!ok)
+        sceIoRemove(path);
+}
 
 /* mjuk attack, exponentiell avklingning */
+static float s_exp_tab[2049];
+static int s_tables_ready;
+#define EXP_TAB_MAX 16.0f
+static void init_tables(void)
+{
+    if (s_tables_ready)
+        return;
+    for (int i = 0; i <= SIN_N; i++)
+        s_sin[i] = sinf(2 * PI * i / SIN_N);
+    for (int i = 0; i <= 2048; i++)
+        s_exp_tab[i] = expf(-EXP_TAB_MAX * (float)i / 2048.0f);
+    s_tables_ready = 1;
+}
+static float fast_exp_neg(float x)
+{
+    if (x <= 0)
+        return 1.0f;
+    if (x >= EXP_TAB_MAX)
+        return 0.0f;
+    float p = x * (2048.0f / EXP_TAB_MAX);
+    int i = (int)p;
+    float f = p - (float)i;
+    return s_exp_tab[i] + (s_exp_tab[i + 1] - s_exp_tab[i]) * f;
+}
+static float fast_sin_cycles(float c)
+{
+    c -= (float)(int)c;
+    float p = c * (float)SIN_N;
+    int i = (int)p;
+    if (i >= SIN_N)
+        i = SIN_N - 1;
+    float f = p - (float)i;
+    return s_sin[i] + (s_sin[i + 1] - s_sin[i]) * f;
+}
 static float env(float t, float attack, float tau)
 {
     if (t < 0)
         return 0;
     float a = t < attack ? t / attack : 1.0f;
-    return a * expf(-(t - (t < attack ? t : attack)) / tau);
+    return a * fast_exp_neg((t - (t < attack ? t : attack)) / tau);
 }
 
-/* sinus via tabell – sinf är för långsam för de längre ljuden */
-#define SIN_N 2048
-static float s_sin[SIN_N + 1];
 static float tone(float t, float freq)
 {
     float ph = t * freq;
-    ph = (ph - floorf(ph)) * SIN_N;
+    ph = (ph - (float)(int)ph) * SIN_N;
     int i = (int)ph;
     if (i >= SIN_N)
         i = SIN_N - 1;
@@ -112,13 +284,13 @@ static float gen_swipe(float t)
 {
     float dur = 0.24f;
     float f = 600 + 2600 * (t / dur);
-    float c = 2 * sinf(PI * f / RATE);
+    float c = 2.0f * fast_sin_cycles(f / (2.0f * RATE));
     float in = noise();
     /* tillståndsvariabelfilter (bandpass) */
     float hi = in - s_bp_lo - 0.5f * s_bp_band;
     s_bp_band += c * hi;
     s_bp_lo += c * s_bp_band;
-    float shape = sinf(PI * fminf(t / dur, 1.0f));
+    float shape = fast_sin_cycles(0.5f * minf_(t / dur, 1.0f));
     return s_bp_band * shape * shape + tone(t, 1760 + 600 * t / dur) * env(t, 0.03f, 0.05f) * 0.08f;
 }
 
@@ -152,11 +324,11 @@ static float gen_open(float t)
 static float gen_launch(float t)
 {
     static const float notes[] = { 523.3f, 659.3f, 784.0f, 1046.5f, 1318.5f };
-    float swell = (t < 0.18f ? t / 0.18f : expf(-(t - 0.18f) / 0.35f));
+    float swell = (t < 0.18f ? t / 0.18f : fast_exp_neg((t - 0.18f) / 0.35f));
     float sum = 0;
     for (int i = 0; i < 5; i++)
         sum += tone(t, notes[i] * (1 + 0.002f * i)) * (i < 4 ? 1.0f : 0.5f);
-    float air = noise() * 0.12f * swell * (0.5f + 0.5f * sinf(2 * PI * 7 * t));
+    float air = noise() * 0.12f * swell * (0.5f + 0.5f * fast_sin_cycles(7.0f * t));
     return sum * swell * 0.25f + air;
 }
 
@@ -181,13 +353,13 @@ static float gen_boot(float t)
     /* ackordet (A-dur med nia), varje ton i två lätt ostämda kopior */
     static const float notes[] = { 110.0f, 164.8f, 220.0f, 277.2f, 329.6f, 493.9f };
     static const float gain[] = { 0.50f, 0.45f, 0.40f, 0.30f, 0.26f, 0.14f };
-    float pad_env = fminf(t / 0.65f, 1.0f);
+    float pad_env = minf_(t / 0.65f, 1.0f);
     pad_env *= pad_env;
     if (t > 0.78f)
-        pad_env *= 1.0f - 0.45f * fminf((t - 0.78f) / 0.18f, 1.0f);     /* dippen före skimret */
+        pad_env *= 1.0f - 0.45f * minf_((t - 0.78f) / 0.18f, 1.0f);     /* dippen före skimret */
     if (t > BOOT_SHIMMER)
-        pad_env *= 0.55f + 0.45f * expf(-(t - BOOT_SHIMMER) / 0.75f);
-    pad_env *= 1.0f - fminf(fmaxf(t - 1.85f, 0) / 0.60f, 1.0f);         /* tonar ut */
+        pad_env *= 0.55f + 0.45f * fast_exp_neg((t - BOOT_SHIMMER) / 0.75f);
+    pad_env *= 1.0f - minf_(maxf_(t - 1.85f, 0.0f) / 0.60f, 1.0f);         /* tonar ut */
     float pad = 0;
     for (int i = 0; i < 6; i++)
         pad += (tone(t, notes[i] * 1.0021f) + tone(t, notes[i] * 0.9979f)) * gain[i];
@@ -198,12 +370,12 @@ static float gen_boot(float t)
     /* svepet: brus genom ett bandpass som sveper uppåt och klingar av */
     float d = t - (BOOT_SHIMMER - 0.18f);
     if (d > 0 && d < 1.65f) {
-        float f = 700 + 4800 * fminf(d / 0.38f, 1.0f);
-        float c = 2 * sinf(PI * f / RATE);
+        float f = 700 + 4800 * minf_(d / 0.38f, 1.0f);
+        float c = 2.0f * fast_sin_cycles(f / (2.0f * RATE));
         float hi = noise() - s_bt_lo - 0.4f * s_bt_band;
         s_bt_band += c * hi;
         s_bt_lo += c * s_bt_band;
-        float sw = d < 0.22f ? d / 0.22f : expf(-(d - 0.22f) / 0.32f);
+        float sw = d < 0.22f ? d / 0.22f : fast_exp_neg((d - 0.22f) / 0.32f);
         out += s_bt_band * sw * sw * 0.32f;
     }
     /* glitter */
@@ -217,8 +389,9 @@ static float gen_boot(float t)
 
 static void build_sounds(void)
 {
-    for (int i = 0; i <= SIN_N; i++)
-        s_sin[i] = sinf(2 * PI * i / SIN_N);
+    if (load_cached_sounds())
+        return;
+    init_tables();
     /* startljudet behövs bara första gången (inte efter USB-läge o.d.) */
     static int boot_done;
     if (!boot_done && g_boot_anim && !s_skip_boot) {
@@ -236,6 +409,7 @@ static void build_sounds(void)
     render(SND_LAUNCH, 1.10f, 0.32f, gen_launch);
     render(SND_ERROR, 0.26f, 0.24f, gen_error);
     s_built = 1;
+    s_cache_pending = 1; /* write sounds.bin on the first idle turn so later boots skip synthesis */
 }
 
 /* --- mixer --- */
@@ -248,8 +422,16 @@ static int audio_thread(SceSize args, void *argp)
     int buf = 0, tail = 0;
     while (!s_quit) {
         if (s_boot_req) { /* startskärmen efter viloläge – inget annat spelas då */
-            s_bt_lo = s_bt_band = s_air_lo = 0;
-            render(SND_BOOT, BOOT_SECONDS, 0.40f, gen_boot);
+            int len = 0;
+            short *boot = load_cached_sound(SND_BOOT, &len);
+            if (boot) {
+                s_samples[SND_BOOT].data = boot;
+                s_samples[SND_BOOT].len = len;
+            } else {
+                init_tables();
+                s_bt_lo = s_bt_band = s_air_lo = 0;
+                render(SND_BOOT, BOOT_SECONDS, 0.40f, gen_boot);
+            }
             s_boot_req = 0;
         }
         int any = 0;
@@ -261,6 +443,10 @@ static int audio_thread(SceSize args, void *argp)
             tail--; /* kanalen ska sluta på tystnad, inte på en bit av ljudet */
         } else {
             s_fade = 0; /* inget spelas – en begärd uttoning gäller inte nästa ljud */
+            if (s_cache_pending) {
+                s_cache_pending = 0;
+                save_cached_sounds();
+            }
             sceKernelDelayThread(4000);
             continue;
         }
