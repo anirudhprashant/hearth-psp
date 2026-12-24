@@ -47,6 +47,7 @@ typedef struct {
     char info[48];               /* INFO-värde / undertext */
     int plugin;                  /* >0: plugin nr (1-baserat) */
     int own;                     /* psp5:s egen inställning (psp5.cfg) */
+    int street_oc;               /* ms0:/seplugins/oc_street.cfg */
 } Item;
 
 typedef struct {
@@ -70,7 +71,7 @@ static struct {
     float scroll, open, time;
     int confirm_item;   /* -1 = ingen */
     float confirm_time;
-    int cfw_dirty, plugins_dirty, own_dirty, toast_pending;
+    int cfw_dirty, plugins_dirty, own_dirty, street_oc_dirty, toast_pending;
     float save_timer;
     int repeat_dir;
     float repeat_timer;
@@ -79,7 +80,9 @@ static struct {
 } S;
 
 /* valtexter byggs om när språket ändras */
-static const char *const OPT_CLOCK[] = { "Auto", "133 MHz", "222 MHz", "333 MHz", "383 MHz", "403 MHz", "423 MHz", "443 MHz" };
+static const char *const OPT_CLOCK[] = { "Auto", "133 MHz", "222 MHz", "333 MHz", "383 MHz", "403 MHz", "423 MHz", "443 MHz", "483 MHz" };
+static const char *const OPT_STREET_OC[] = { "Off", "515 MHz", "534 MHz" };
+static unsigned char s_street_oc;
 static const char *OPT_HIGHMEM[5], *OPT_MSCACHE[4], *OPT_INFERNO[3], *OPT_LOGOS[4], *OPT_PICS[4];
 static const char *OPT_UMDREG[4], *OPT_VSHREG[14], *OPT_LANG[LANG_COUNT], *OPT_BATTERY[3];
 static const char *OPT_SCREEN_OFF[5], *OPT_AUTO_SLEEP[5]; /* minuter: se config.h */
@@ -310,6 +313,10 @@ static void build(int rebuild)
     int nclock = ark4 ? CLOCK_333 + 1 : N(OPT_CLOCK);
     choice(c, L(S_CPU_GAME), &g_cfw.clock_game, (const char **)OPT_CLOCK, nclock);
     choice(c, L(S_CPU_XMB), &g_cfw.clock_vsh, (const char **)OPT_CLOCK, nclock);
+    if (sys_street_oc_present()) {
+        choice(c, "Street OC", &s_street_oc, (const char **)OPT_STREET_OC, 3);
+        c->items[c->count - 1].street_oc = 1;
+    }
     if (!psp1000) {
         if (ark4)
             toggle(c, L(S_EXTRA_MEM), &g_cfw.highmem);
@@ -389,6 +396,7 @@ void settings_open(void)
     snprintf(path, sizeof(path), "%sSETTINGS.TXT", sys_ark_dir());
     arkcfg_load(path);
     plugins_load(sys_ark_dir());
+    s_street_oc = sys_street_oc_present() ? (unsigned char)sys_street_oc_get() : 0;
     load_walls();
     build(0);
     memset(&S, 0, sizeof(S));
@@ -411,7 +419,9 @@ static void flush_dirty(void)
             plugins_get(i)->on = s_plugin_on[i];
         plugins_save();
     }
-    S.cfw_dirty = S.plugins_dirty = S.own_dirty = 0;
+    if (S.street_oc_dirty)
+        sys_street_oc_set(s_street_oc);
+    S.cfw_dirty = S.plugins_dirty = S.own_dirty = S.street_oc_dirty = 0;
     S.save_timer = 0;
 }
 
@@ -449,7 +459,9 @@ static int vertical(const UiInput *in, float dt)
 
 static void mark_dirty(const Item *it)
 {
-    if (it->own) {
+    if (it->street_oc) {
+        S.street_oc_dirty = 1;
+    } else if (it->own) {
         S.own_dirty = 1;
     } else if (it->plugin) {
         S.plugins_dirty = 1;

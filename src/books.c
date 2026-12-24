@@ -19,8 +19,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <ctype.h>
 #include "books.h"
 #include "config.h"
+#include "dict.h"
 #include "gfx.h"
 #include "image.h"
 #include "osd.h"
@@ -145,6 +147,7 @@ static PageLine s_prev_lines[MAX_LINES];
 static int   s_prev_nlines = 0;
 static float s_turn_anim = 0.0f;
 static int   s_turn_dir = 1;
+static u64   s_last_page_us = 0; /* measured draw time of a plain reader page */
 static int   s_cur_off = 0;
 static int   s_page_end = 0;
 
@@ -159,13 +162,42 @@ static int   s_nbmks = 0;
 static int   s_theme_idx = 0;
 static int   s_size_idx = 2; /* default M (0.62f) */
 static int   s_rot = 0;      /* 0 = Landscape 480x272, 1 = Portrait CW, 2 = Portrait CCW */
-static int   s_serif = 1;    /* default ON: classic book Serif (ltn1/ltn5) */
+static int   s_font_id = 0;  /* 0 = crisp Sans (default); 1.. = card serifs / stock Serif */
 static int   s_spacing = 1;  /* 0=Tight, 1=Cozy, 2=Airy */
 static int   s_margin = 1;   /* 0=Compact, 1=Book, 2=Wide */
 static int   s_justify = 1;  /* default ON: crisp justified body paragraphs */
 static int   s_chrome = 0;   /* 0=Standard, 1=Minimal, 2=Focus */
 
 static int   s_cpu_fast = 1;
+
+/* Word lookup mode (Square): highlights words on the current page and
+ * shows an offline WordNet definition card without leaving the page. */
+#define MAX_PAGE_WORDS 1024
+#define MAX_DEF_WRAP   16
+#define DEF_WRAP_LEN   112
+#define LOOKUP_BODY_SIZE 0.46f
+#define LOOKUP_LINE_H    11.5f
+#define LOOKUP_HEAD_SIZE 0.56f
+
+typedef struct {
+    short line;
+    short start;
+    short len;
+    float x;
+    float w;
+} PageWord;
+
+static int      s_lookup = 0;
+static PageWord s_pwords[MAX_PAGE_WORDS];
+static int      s_npwords = 0;
+static int      s_word_sel = 0;
+static int      s_def_state = 0; /* 1 found, 2 not found, 3 dictionary missing */
+static char     s_def_head[64];
+static char     s_def_base[64];
+static char     s_def_text[600];
+static char     s_def_wrapped[MAX_DEF_WRAP][DEF_WRAP_LEN];
+static int      s_def_nlines = 0;
+static int      s_def_trunc = 0;
 
 static BookEntry s_books[MAX_BOOKS];
 static Texture *s_covers[MAX_BOOKS];
@@ -479,8 +511,11 @@ static void load_prefs_and_positions(BookEntry *books, int nbooks)
             } else if (strcmp(p, "__rot") == 0) {
                 if (val >= 0 && val < 3)
                     s_rot = val;
-            } else if (strcmp(p, "__serif") == 0) {
-                s_serif = (val != 0);
+            } else if (strcmp(p, "__font") == 0) {
+                if (val >= 0 && val < 16)
+                    s_font_id = val;
+            } else if (strcmp(p, "__serif") == 0) { /* old prefs: Sans/Serif toggle */
+                s_font_id = val ? 1 : 0;
             } else if (strcmp(p, "__spacing") == 0) {
                 if (val >= 0 && val < 3)
                     s_spacing = val;
@@ -518,8 +553,8 @@ static void save_prefs_and_positions(const BookEntry *books, int nbooks)
         return;
     char line[256];
     int n = snprintf(line, sizeof(line),
-                     "__theme=%d\n__size=%d\n__rot=%d\n__serif=%d\n__spacing=%d\n__margin=%d\n__justify=%d\n__chrome=%d\n",
-                     s_theme_idx, s_size_idx, s_rot, s_serif, s_spacing, s_margin, s_justify, s_chrome);
+                     "__theme=%d\n__size=%d\n__rot=%d\n__font=%d\n__spacing=%d\n__margin=%d\n__justify=%d\n__chrome=%d\n",
+                     s_theme_idx, s_size_idx, s_rot, s_font_id, s_spacing, s_margin, s_justify, s_chrome);
     sceIoWrite(fd, line, n);
     for (int i = 0; i < nbooks; i++) {
         if (books[i].saved_off > 0) {
@@ -917,7 +952,7 @@ static void layout_page(int start_off)
     float bot = text_bottom();
 
     /* Measure with the exact active reading font so line-wraps match rendered glyphs */
-    font_set_serif(s_serif);
+    font_set_serif(s_font_id != 0);
 
     int pos = start_off;
     skip_spaces_and_blank_lines(&pos);
@@ -949,40 +984,47 @@ static void layout_page(int start_off)
             continue;
         }
 
-        /* Heading line: "## Title" */
-        int is_heading = (trimmed_end - pos > 3 && s_text[pos] == '#' && s_text[pos + 1] == '#' && s_text[pos + 2] == ' ');
-        if (is_heading) {
+        /* Heading line: "## Title" (indexed chapter) or "### Title" (subheading) */
+        int hlevel = 0;
+        if (trimmed_end - pos > 4 && s_text[pos] == '#' && s_text[pos + 1] == '#' &&
+            s_text[pos + 2] == '#' && s_text[pos + 3] == ' ')
+            hlevel = 3;
+        else if (trimmed_end - pos > 3 && s_text[pos] == '#' && s_text[pos + 1] == '#' && s_text[pos + 2] == ' ')
+            hlevel = 2;
+        if (hlevel) {
+            float hs = (hlevel == 2) ? hsize : (fsize + 0.04f);
+            float hl = (hlevel == 2) ? hlh : (lh + 1.5f);
             if (s_nlines > 0) {
                 /* If near the bottom of the page, start heading cleanly on next page */
-                if (y + hlh * 1.4f > bot)
+                if (y + hl * 1.4f > bot)
                     break;
-                y += lh * 0.55f;
+                y += lh * (hlevel == 2 ? 0.55f : 0.30f);
             }
-            int hpos = pos + 3;
+            int hpos = pos + hlevel + 1;
             int first_hline = 1;
             while (hpos < trimmed_end && s_nlines < MAX_LINES) {
                 if (y > bot)
                     break;
                 int np = hpos;
                 PageLine *pl = &s_lines[s_nlines];
-                int n = wrap_one_line(hpos, trimmed_end, hsize, 1, max_w, pl->text, sizeof(pl->text), &np);
+                int n = wrap_one_line(hpos, trimmed_end, hs, 1, max_w, pl->text, sizeof(pl->text), &np);
                 if (n <= 0)
                     break;
                 pl->y = y;
-                pl->size = hsize;
+                pl->size = hs;
                 pl->bold = 1;
-                pl->is_heading = first_hline ? 1 : 2;
+                pl->is_heading = (hlevel == 2) ? (first_hline ? 1 : 2) : (first_hline ? 3 : 4);
                 pl->justify = 0;
                 s_nlines++;
                 first_hline = 0;
-                y += hlh;
+                y += hl;
                 hpos = np;
             }
             if (hpos < trimmed_end) {
                 pos = hpos;
                 break;
             }
-            y += lh * 0.25f;
+            y += lh * (hlevel == 2 ? 0.25f : 0.10f);
             pos = (eol < s_text_len) ? eol + 1 : s_text_len;
             continue;
         }
@@ -1065,11 +1107,11 @@ static void draw_justified_line(float x, float y, float size, int bold, u32 colo
         r_text(x, y, size, bold, color, ALIGN_LEFT, line);
         return;
     }
-    const char *ws[40];
-    int wl[40];
+    const char *ws[96];
+    int wl[96];
     int nw = 0;
     const char *p = line;
-    while (*p && nw < 40) {
+    while (*p && nw < 96) {
         while (*p == ' ') p++;
         if (!*p) break;
         const char *st = p;
@@ -1089,7 +1131,7 @@ static void draw_justified_line(float x, float y, float size, int bold, u32 colo
         r_text(x, y, size, bold, color, ALIGN_LEFT, line);
         return;
     }
-    float ww[40], words_sum = 0.0f;
+    float ww[96], words_sum = 0.0f;
     char wbuf[96];
     for (int i = 0; i < nw; i++) {
         int l = wl[i] < (int)sizeof(wbuf) - 1 ? wl[i] : (int)sizeof(wbuf) - 1;
@@ -1118,7 +1160,7 @@ static void draw_page_lines(const PageLine *lines, int nlines, float ox, u8 alph
 {
     if (alpha == 0)
         return;
-    font_set_serif(s_serif);
+    font_set_serif(s_font_id != 0);
     u32 ac = COLOR_ALPHA(reader_accent(), alpha);
     for (int i = 0; i < nlines; i++) {
         const PageLine *pl = &lines[i];
@@ -1127,9 +1169,461 @@ static void draw_page_lines(const PageLine *lines, int nlines, float ox, u8 alph
             draw_justified_line(px_m + ox, pl->y, pl->size, pl->bold, col, max_w, pl->text);
         else
             r_text(px_m + ox, pl->y, pl->size, pl->bold, col, ALIGN_LEFT, pl->text);
-        if (pl->is_heading && (i + 1 >= nlines || !lines[i + 1].is_heading))
+        int this_h2 = (pl->is_heading == 1 || pl->is_heading == 2);
+        int next_cont = (i + 1 < nlines && lines[i + 1].is_heading == 2);
+        if (this_h2 && !next_cont)
             r_rect(px_m + ox, pl->y + 4.5f, 44.0f, 1.5f, ac);
     }
+}
+
+/* --- Dictionary / word lookup mode --- */
+
+static int word_char_len(const char *s, int i, int n)
+{
+    u8 c = (u8)s[i];
+    if (isalnum(c))
+        return 1;
+    if ((c == '\'' || c == '-') && i + 1 < n && isalnum((u8)s[i + 1]))
+        return 1;
+    /* UTF-8 curly apostrophe U+2019/U+2018 between letters */
+    if (c == 0xE2 && i + 3 < n && (u8)s[i + 1] == 0x80 &&
+        ((u8)s[i + 2] == 0x99 || (u8)s[i + 2] == 0x98) && isalnum((u8)s[i + 3]))
+        return 3;
+    return 0;
+}
+
+/* Rebuild word boxes for the visible page, mirroring draw_page_lines() so the
+ * highlight sits exactly around each word (including justified spacing). */
+static void build_page_words(void)
+{
+    s_npwords = 0;
+    if (!s_text)
+        return;
+    font_set_serif(s_font_id != 0);
+    float px = pad_x();
+    float max_w = text_max_w();
+
+    for (int li = 0; li < s_nlines; li++) {
+        const PageLine *pl = &s_lines[li];
+        int sp[96], sl[96], nw = 0;
+        int m = (int)strlen(pl->text);
+        int p = 0;
+        while (p < m && nw < 96) {
+            while (p < m && !isalnum((u8)pl->text[p]))
+                p++;
+            if (p >= m)
+                break;
+            int st = p;
+            while (p < m) {
+                int cl = word_char_len(pl->text, p, m);
+                if (!cl)
+                    break;
+                p += cl;
+            }
+            sp[nw] = st;
+            sl[nw] = p - st;
+            nw++;
+        }
+        if (nw <= 0)
+            continue;
+        if (s_npwords + nw > MAX_PAGE_WORDS)
+            nw = MAX_PAGE_WORDS - s_npwords;
+        if (nw <= 0)
+            break;
+
+        float ww[96];
+        int justified = 0;
+        float gap = 0.0f;
+        if (pl->justify && !pl->is_heading && s_justify && nw >= 3) {
+            float full_w = text_width(pl->size, pl->bold, pl->text);
+            float space_w = text_width(pl->size, pl->bold, " ");
+            if (space_w < 1.5f)
+                space_w = 2.5f;
+            if (!(full_w < max_w * 0.72f || full_w >= max_w)) {
+                float sum = 0.0f;
+                char wb[LINE_BUF_SZ];
+                for (int i = 0; i < nw; i++) {
+                    int l = sl[i] < (int)sizeof(wb) - 1 ? sl[i] : (int)sizeof(wb) - 1;
+                    memcpy(wb, pl->text + sp[i], (size_t)l);
+                    wb[l] = 0;
+                    ww[i] = text_width(pl->size, pl->bold, wb);
+                    sum += ww[i];
+                }
+                gap = (max_w - sum) / (float)(nw - 1);
+                if (!(gap <= space_w * 0.85f || gap > space_w * 2.15f))
+                    justified = 1;
+            }
+        }
+
+        if (justified) {
+            float cx = px;
+            for (int i = 0; i < nw; i++) {
+                PageWord *pw = &s_pwords[s_npwords++];
+                pw->line = (short)li;
+                pw->start = (short)sp[i];
+                pw->len = (short)sl[i];
+                pw->x = cx;
+                pw->w = ww[i];
+                cx += ww[i] + gap;
+            }
+        } else {
+            char prefix[LINE_BUF_SZ];
+            for (int i = 0; i < nw; i++) {
+                int l = sl[i] < 64 ? sl[i] : 64;
+                char wb[72];
+                memcpy(wb, pl->text + sp[i], (size_t)l);
+                wb[l] = 0;
+                memcpy(prefix, pl->text, (size_t)sp[i]);
+                prefix[sp[i]] = 0;
+                float wx = px + (sp[i] > 0 ? text_width(pl->size, pl->bold, prefix) : 0.0f);
+                PageWord *pw = &s_pwords[s_npwords++];
+                pw->line = (short)li;
+                pw->start = (short)sp[i];
+                pw->len = (short)sl[i];
+                pw->x = wx;
+                pw->w = text_width(pl->size, pl->bold, wb);
+            }
+        }
+    }
+}
+
+/* Wrap the definition into panel-width lines (senses separated by '\n'). */
+static void def_wrap(const char *body)
+{
+    s_def_nlines = 0;
+    s_def_trunc = 0;
+    float max_w = v_w() - 20.0f - 20.0f;
+    float size = LOOKUP_BODY_SIZE;
+    const char *p = body;
+    while (*p) {
+        const char *e = strchr(p, '\n');
+        int plen = e ? (int)(e - p) : (int)strlen(p);
+        char line[DEF_WRAP_LEN];
+        line[0] = 0;
+        int ll = 0;
+        int i = 0;
+        while (i < plen) {
+            while (i < plen && (p[i] == ' ' || p[i] == '\t'))
+                i++;
+            if (i >= plen)
+                break;
+            int ws = i;
+            while (i < plen && p[i] != ' ' && p[i] != '\t')
+                i++;
+            int wl = i - ws;
+            if (wl > DEF_WRAP_LEN - 1)
+                wl = DEF_WRAP_LEN - 1;
+            char word[DEF_WRAP_LEN];
+            char cand[DEF_WRAP_LEN];
+            memcpy(word, p + ws, (size_t)wl);
+            word[wl] = 0;
+            if (ll > 0)
+                snprintf(cand, sizeof(cand), "%s %s", line, word);
+            else
+                snprintf(cand, sizeof(cand), "%s", word);
+            if (text_width(size, 0, cand) <= max_w) {
+                snprintf(line, sizeof(line), "%s", cand);
+                ll = (int)strlen(line);
+                continue;
+            }
+            if (ll > 0) {
+                if (s_def_nlines >= MAX_DEF_WRAP) {
+                    s_def_trunc = 1;
+                    break;
+                }
+                snprintf(s_def_wrapped[s_def_nlines++], DEF_WRAP_LEN, "%s", line);
+                line[0] = 0;
+                ll = 0;
+            }
+            int wl2 = (int)strlen(word);
+            while (wl2 > 1 && text_width(size, 0, word) > max_w)
+                word[--wl2] = 0;
+            snprintf(line, sizeof(line), "%s", word);
+            ll = wl2;
+        }
+        if (ll > 0) {
+            if (s_def_nlines >= MAX_DEF_WRAP) {
+                s_def_trunc = 1;
+                break;
+            }
+            snprintf(s_def_wrapped[s_def_nlines++], DEF_WRAP_LEN, "%s", line);
+        }
+        if (s_def_trunc || !e)
+            break;
+        p = e + 1;
+    }
+    if (s_def_trunc && s_def_nlines > 0) {
+        char *last = s_def_wrapped[s_def_nlines - 1];
+        int len = (int)strlen(last);
+        while (len > 0) {
+            char tmp[DEF_WRAP_LEN];
+            snprintf(tmp, sizeof(tmp), "%.*s...", len, last);
+            if (text_width(size, 0, tmp) <= max_w) {
+                snprintf(last, DEF_WRAP_LEN, "%s", tmp);
+                break;
+            }
+            len--;
+        }
+    }
+}
+
+static void lookup_refresh(void)
+{
+    s_def_state = 0;
+    s_def_nlines = 0;
+    s_def_trunc = 0;
+    s_def_text[0] = 0;
+    s_def_base[0] = 0;
+    s_def_head[0] = 0;
+    if (!s_lookup || s_word_sel < 0 || s_word_sel >= s_npwords)
+        return;
+    const PageWord *pw = &s_pwords[s_word_sel];
+    const PageLine *pl = &s_lines[pw->line];
+    int l = pw->len;
+    if (l > (int)sizeof(s_def_head) - 1)
+        l = (int)sizeof(s_def_head) - 1;
+    memcpy(s_def_head, pl->text + pw->start, (size_t)l);
+    s_def_head[l] = 0;
+
+    int r = dict_lookup(s_def_head, s_def_text, sizeof(s_def_text), s_def_base, sizeof(s_def_base));
+    if (r > 0) {
+        s_def_state = 1;
+        def_wrap(s_def_text);
+    } else if (r < 0) {
+        s_def_state = 3;
+        def_wrap("Dictionary not found.\nPut dictionary.dat in PSP5/.");
+    } else {
+        s_def_state = 2;
+        def_wrap("No definition found.");
+    }
+}
+
+static void lookup_exit(void)
+{
+    s_lookup = 0;
+    s_npwords = 0;
+    s_word_sel = 0;
+    s_def_nlines = 0;
+    s_def_state = 0;
+}
+
+static int lookup_enter(void)
+{
+    if (!dict_ready())
+        return 0;
+    s_lookup = 1;
+    s_turn_anim = 0.0f;
+    s_prev_nlines = 0;
+    s_word_sel = 0;
+    build_page_words();
+    if (s_npwords <= 0) {
+        lookup_exit();
+        return 0;
+    }
+    lookup_refresh();
+    return 1;
+}
+
+static int lookup_move_word(int dir)
+{
+    int ns = s_word_sel + dir;
+    if (ns < 0 || ns >= s_npwords)
+        return 0;
+    s_word_sel = ns;
+    lookup_refresh();
+    return 1;
+}
+
+static int lookup_move_line(int dir)
+{
+    if (s_npwords <= 0 || s_word_sel < 0 || s_word_sel >= s_npwords)
+        return 0;
+    const PageWord *cur = &s_pwords[s_word_sel];
+    int target_line = cur->line + dir;
+    int found_any = 0;
+    while (target_line >= 0 && target_line < s_nlines) {
+        for (int i = 0; i < s_npwords; i++) {
+            if (s_pwords[i].line == target_line) {
+                found_any = 1;
+                break;
+            }
+        }
+        if (found_any)
+            break;
+        target_line += dir;
+    }
+    if (!found_any)
+        return 0;
+    float cx = cur->x + cur->w * 0.5f;
+    int best = -1;
+    float bestd = 1e9f;
+    for (int i = 0; i < s_npwords; i++) {
+        if (s_pwords[i].line != target_line)
+            continue;
+        float mx = s_pwords[i].x + s_pwords[i].w * 0.5f;
+        float d = mx > cx ? mx - cx : cx - mx;
+        if (d < bestd) {
+            bestd = d;
+            best = i;
+        }
+    }
+    if (best < 0 || best == s_word_sel)
+        return 0;
+    s_word_sel = best;
+    lookup_refresh();
+    return 1;
+}
+
+static int lookup_turn_page(int dir)
+{
+    if (dir > 0) {
+        if (s_page_end >= s_text_len)
+            return 0;
+        if (s_hist && s_nhist < HIST_MAX)
+            s_hist[s_nhist++] = s_cur_off;
+        s_prev_nlines = 0;
+        s_turn_anim = 0.0f;
+        layout_page(s_page_end);
+        build_page_words();
+        s_word_sel = 0;
+    } else {
+        int prev = -1;
+        if (s_nhist > 0 && s_hist)
+            prev = s_hist[--s_nhist];
+        else if (s_cur_off > 0)
+            prev = find_prev_fallback(s_cur_off);
+        if (prev < 0)
+            return 0;
+        s_prev_nlines = 0;
+        s_turn_anim = 0.0f;
+        layout_page(prev);
+        build_page_words();
+        s_word_sel = s_npwords > 0 ? s_npwords - 1 : 0;
+    }
+    if (s_npwords <= 0) {
+        lookup_refresh();
+        return 0;
+    }
+    lookup_refresh();
+    return 1;
+}
+
+static void draw_lookup_highlight(const ReaderTheme *th)
+{
+    if (!s_lookup || s_word_sel < 0 || s_word_sel >= s_npwords)
+        return;
+    const PageWord *pw = &s_pwords[s_word_sel];
+    const PageLine *pl = &s_lines[pw->line];
+    font_set_serif(s_font_id != 0);
+    float top = pl->y - pl->size * 12.6f - 1.0f;
+    float bot = pl->y + pl->size * 3.4f + 1.0f;
+    u32 fill = COLOR_ALPHA(reader_accent(), is_light_theme() ? 84 : 92);
+    r_round_rect(pw->x - 2.0f, top, pw->w + 4.0f, bot - top, 3.0f, fill);
+    r_rect(pw->x - 1.0f, bot - 1.5f, pw->w + 2.0f, 1.5f, COLOR_ALPHA(reader_accent(), 230));
+    char wb[LINE_BUF_SZ];
+    int l = pw->len;
+    if (l > (int)sizeof(wb) - 1)
+        l = (int)sizeof(wb) - 1;
+    memcpy(wb, pl->text + pw->start, (size_t)l);
+    wb[l] = 0;
+    r_text(pw->x, pl->y, pl->size, pl->bold, th->heading, ALIGN_LEFT, wb);
+}
+
+static void draw_lookup_panel(const ReaderTheme *th)
+{
+    if (!s_lookup || s_word_sel < 0 || s_word_sel >= s_npwords)
+        return;
+    const PageWord *pw = &s_pwords[s_word_sel];
+    const PageLine *pl = &s_lines[pw->line];
+    float vw = v_w(), vh = v_h();
+    const float ps = LOOKUP_BODY_SIZE, lh = LOOKUP_LINE_H, hs = LOOKUP_HEAD_SIZE;
+    const float pad_x = 10.0f, pad_top = 8.0f, pad_bot = 7.0f;
+    const float head_h = 17.0f;
+    float pw_box = vw - 20.0f;
+    float px = 10.0f;
+    float inner_w = pw_box - pad_x * 2.0f;
+
+    float wy_top = pl->y - pl->size * 12.6f;
+    float wy_bot = pl->y + pl->size * 3.4f;
+    float top_limit = 4.0f;
+    float bot_limit = vh - 23.0f;
+    float avail_above = wy_top - 6.0f - top_limit;
+    float avail_below = bot_limit - 6.0f - wy_bot;
+    int place_above = (wy_top > vh * 0.5f);
+    float avail = place_above ? avail_above : avail_below;
+    int n = s_def_nlines;
+    float natural_h = pad_top + head_h + n * lh + pad_bot;
+    if (natural_h > avail) {
+        float other = place_above ? avail_below : avail_above;
+        if (other > avail) {
+            place_above = !place_above;
+            avail = other;
+        }
+    }
+    int max_lines = (int)((avail - pad_top - head_h - pad_bot) / lh);
+    if (max_lines < 1)
+        max_lines = 1;
+    if (max_lines > n)
+        max_lines = n;
+    if (max_lines > MAX_DEF_WRAP)
+        max_lines = MAX_DEF_WRAP;
+    float ph = pad_top + head_h + max_lines * lh + pad_bot;
+    float py = place_above ? (wy_top - 6.0f - ph) : (wy_bot + 6.0f);
+    if (py < 2.0f)
+        py = 2.0f;
+    if (py + ph > vh - 2.0f)
+        py = vh - 2.0f - ph;
+
+    r_round_rect(px, py, pw_box, ph, 8.0f, COLOR_ALPHA(th->panel, 255));
+    r_ring(px, py, pw_box, ph, 8.0f, th->rule);
+
+    /* Heading: highlighted word (original case) + base headword when inflected */
+    char head[96];
+    char base_txt[72] = "";
+    int base_diff = (s_def_base[0] && strcasecmp(s_def_base, s_def_head) != 0);
+    if (base_diff)
+        snprintf(base_txt, sizeof(base_txt), "  from %s", s_def_base);
+    float hx = px + pad_x;
+    float hy = py + pad_top + 8.5f;
+    float base_w = base_diff ? text_width(0.43f, 0, base_txt) : 0.0f;
+    float head_avail = inner_w - base_w;
+    if (head_avail < 40.0f) {
+        base_w = 0.0f;
+        base_txt[0] = 0;
+        head_avail = inner_w;
+    }
+    text_ellipsis(head, sizeof(head), s_def_head, hs, head_avail);
+    r_text(hx, hy, hs, 1, th->heading, ALIGN_LEFT, head);
+    if (base_txt[0]) {
+        float hw = text_width(hs, 1, head);
+        r_text(hx + hw, hy, 0.43f, 0, th->dim, ALIGN_LEFT, base_txt);
+    }
+    r_rect(hx, py + pad_top + head_h - 5.0f, 26.0f, 1.5f, reader_accent());
+
+    /* Definition lines */
+    float by = py + pad_top + head_h + 8.5f;
+    for (int i = 0; i < max_lines && i < s_def_nlines; i++) {
+        char line[DEF_WRAP_LEN + 8];
+        int more = (i == max_lines - 1) && ((max_lines < s_def_nlines) || s_def_trunc);
+        if (more) {
+            snprintf(line, sizeof(line), "%s ...", s_def_wrapped[i]);
+            if (text_width(ps, 0, line) > inner_w)
+                text_ellipsis(line, sizeof(line), s_def_wrapped[i], ps, inner_w);
+        } else {
+            snprintf(line, sizeof(line), "%s", s_def_wrapped[i]);
+        }
+        u32 col = (s_def_state == 1) ? th->fg : th->dim;
+        r_text(px + pad_x, by + i * lh, ps, 0, col, ALIGN_LEFT, line);
+    }
+
+    /* Controls hint pill */
+    const char *hint = "D-Pad Move  ·  L/R Page  ·  O Done";
+    float hint_sz = text_fit(0.40f, 0.32f, 0, vw - 24.0f, hint);
+    float hw2 = text_width(hint_sz, 0, hint) + 18.0f;
+    float hy2 = vh - 20.0f;
+    r_round_rect((vw - hw2) * 0.5f, hy2, hw2, 17.0f, 8.5f, th->panel);
+    r_ring((vw - hw2) * 0.5f, hy2, hw2, 17.0f, 8.5f, th->rule);
+    r_text(vw * 0.5f, hy2 + 12.0f, hint_sz, 0, th->dim, ALIGN_CENTER, hint);
 }
 
 static void draw_dogear(const ReaderTheme *th, float vw)
@@ -1192,6 +1686,9 @@ static void draw_reader_frame(const BookEntry *book, int menu_open, int menu_tab
     } else {
         draw_page_lines(s_lines, s_nlines, 0.0f, 255, th, px_m, max_w);
     }
+
+    if (s_lookup && !menu_open && s_turn_anim <= 0.001f)
+        draw_lookup_highlight(th);
 
     /* Crisp dog-ear fold when this page is bookmarked */
     if (page_bookmark_idx() >= 0)
@@ -1268,13 +1765,14 @@ static void draw_reader_frame(const BookEntry *book, int menu_open, int menu_tab
 
     /* Transient toast anchored at top-center (never obscures reading lines) */
     if (!menu_open && toast && toast[0]) {
-        float tw = text_width(0.46f, 0, toast) + 22.0f;
+        float tsz = text_fit(0.46f, 0.32f, 0, vw - 44.0f, toast);
+        float tw = text_width(tsz, 0, toast) + 22.0f;
         if (tw > vw - 20.0f) tw = vw - 20.0f;
         float tx = (vw - tw) / 2.0f;
         float ty = 6.0f;
         r_round_rect(tx, ty, tw, 19.0f, 9.5f, th->panel);
         r_ring(tx, ty, tw, 19.0f, 9.5f, th->rule);
-        r_text(vw / 2.0f, ty + 13.0f, 0.46f, 0, th->heading, ALIGN_CENTER, toast);
+        r_text(vw / 2.0f, ty + 13.0f, tsz, 0, th->heading, ALIGN_CENTER, toast);
     }
 
     /* Tabbed Reader Drawer (Triangle): Chapters | Bookmarks | Display */
@@ -1362,7 +1860,7 @@ static void draw_reader_frame(const BookEntry *book, int menu_open, int menu_tab
             };
             int cur_br = sys_brightness();
             char vals[8][24];
-            snprintf(vals[0], sizeof(vals[0]), "%s", s_serif ? "Serif" : "Sans");
+            snprintf(vals[0], sizeof(vals[0]), "%s", font_reader_name(s_font_id));
             snprintf(vals[1], sizeof(vals[1]), "%s", s_themes[s_theme_idx].name);
             snprintf(vals[2], sizeof(vals[2]), "%s", s_size_names[s_size_idx]);
             snprintf(vals[3], sizeof(vals[3]), "%s", s_spacing_names[s_spacing]);
@@ -1395,6 +1893,8 @@ static void draw_reader_frame(const BookEntry *book, int menu_open, int menu_tab
         }
     }
 
+    if (s_lookup && !menu_open)
+        draw_lookup_panel(th);
     osd_draw();
     gfx_end();
 }
@@ -1714,17 +2214,32 @@ static void turn_to_offset(int next_off, int dir)
     memcpy(s_prev_lines, s_lines, sizeof(s_lines[0]) * s_nlines);
     s_prev_nlines = s_nlines;
     s_turn_dir = dir;
-    s_turn_anim = 1.0f;
+    /* The slide/crossfade redraws both pages every frame. Only animate when a
+     * single page draw leaves room for the second page inside the frame; on
+     * dense pages / heavier fonts flip instantly instead of dragging. */
+    s_turn_anim = (s_last_page_us > 0 && s_last_page_us <= 18000) ? 1.0f : 0.0f;
     layout_page(next_off);
 }
 
 static void apply_display_option(int opt, int dir)
 {
     switch (opt) {
-    case 0:
-        s_serif = !s_serif;
-        layout_page(s_cur_off);
+    case 0: {
+        const int n = font_reader_count();
+        if (n > 1) {
+            int slot = font_reader_slot(s_font_id);
+            if (slot < 0)
+                slot = 0;
+            slot = (slot + (dir < 0 ? n - 1 : 1)) % n;
+            const int nid = font_reader_id(slot);
+            if (nid != s_font_id) {
+                s_font_id = nid;
+                font_set_reader(s_font_id);
+                layout_page(s_cur_off);
+            }
+        }
         break;
+    }
     case 1:
         s_theme_idx = (s_theme_idx + (dir < 0 ? THEME_COUNT - 1 : 1)) % THEME_COUNT;
         break;
@@ -1769,6 +2284,7 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
     load_bookmarks(book->name);
     s_turn_anim = 0.0f;
     s_prev_nlines = 0;
+    font_set_reader(s_font_id);
     layout_page(s_cur_off);
 
     static const short SCREEN_OFF_S[] = { 0, 60, 180, 300, 600 };
@@ -1786,8 +2302,11 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
     u32 rep_btn = 0;
     u64 rep_next_us = 0;
     int rep_steps = 0;
+    int sq_prev = 0;       /* Square is held */
+    int sq_armed = 0;      /* Square press started in normal reading mode */
+    u64 sq_since_us = 0;
 
-    char toast[64] = "L/R Page  ·  △ Menu  ·  SELECT Bookmark";
+    char toast[96] = "L/R Page  ·  △ Menu  ·  SELECT Bookmark  ·  Hold [] Lookup";
     u64 start_t = sceKernelGetSystemTimeWide();
     u64 last_input = start_t;
     u64 last_t = start_t;
@@ -1805,6 +2324,8 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
             sys_wait_resume(running);
             books_set_cpu_fast(1);
             old = ~0u;
+            sq_prev = 0;
+            sq_armed = 0;
             dirty = 2;
             last_t = last_input = sceKernelGetSystemTimeWide();
             continue;
@@ -1824,11 +2345,14 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
         u32 held = remap_dpad(b & ~PSP_CTRL_HOLD);
         u32 pressed = remap_dpad((b & ~old) & ~PSP_CTRL_HOLD);
         old = b;
+        int sq_down = (b & PSP_CTRL_SQUARE) != 0;
 
         if (dark) {
             stick_dir_prev = 0;
             rep_btn = 0;
             rep_steps = 0;
+            sq_prev = sq_down;
+            sq_armed = 0;
             if (pressed) {
                 if (dark == 1)
                     sys_display(1);
@@ -1909,17 +2433,126 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
                 rep_btn = 0;
                 rep_steps = 0;
             }
+        } else if (s_lookup) {
+            u32 nav = held & (PSP_CTRL_UP | PSP_CTRL_DOWN | PSP_CTRL_LEFT | PSP_CTRL_RIGHT);
+            int one = (nav == PSP_CTRL_UP || nav == PSP_CTRL_DOWN ||
+                       nav == PSP_CTRL_LEFT || nav == PSP_CTRL_RIGHT);
+            if (one) {
+                if (nav != rep_btn) {
+                    rep_btn = nav;
+                    rep_steps = 0;
+                    rep_next_us = now + 320000ULL;
+                } else if (now >= rep_next_us) {
+                    pressed |= nav;
+                    rep_steps++;
+                    u64 interval = rep_steps > 12 ? 45000ULL : (rep_steps > 4 ? 70000ULL : 105000ULL);
+                    rep_next_us = now + interval;
+                }
+            } else {
+                rep_btn = 0;
+                rep_steps = 0;
+            }
         } else {
             rep_btn = 0;
             rep_steps = 0;
         }
+
+        /* Square: tap still cycles the theme (original shortcut); hold enters
+         * word lookup for the visible page. */
+        if (sq_down && !sq_prev) {
+            sq_since_us = now;
+            sq_armed = (!menu_open && !s_lookup);
+        }
+        if (!menu_open && !s_lookup) {
+            if (sq_armed && sq_down && now - sq_since_us >= 420000ULL) {
+                sq_armed = 0;
+                books_set_cpu_fast(1);
+                last_input = now;
+                dirty = 2;
+                if (lookup_enter()) {
+                    toast[0] = 0;
+                    toast_until = now;
+                    sound_play(SND_OPEN);
+                } else if (!dict_ready()) {
+                    snprintf(toast, sizeof(toast), "Dictionary missing: PSP5/dictionary.dat");
+                    toast_until = now + 2400000ULL;
+                    sound_play(SND_BACK);
+                } else {
+                    snprintf(toast, sizeof(toast), "No words on this page");
+                    toast_until = now + 1400000ULL;
+                    sound_play(SND_BACK);
+                }
+            }
+            if (!sq_down && sq_prev && sq_armed) {
+                sq_armed = 0;
+                s_theme_idx = (s_theme_idx + 1) % THEME_COUNT;
+                snprintf(toast, sizeof(toast), "Theme: %s", s_themes[s_theme_idx].name);
+                toast_until = now + 1200000ULL;
+                sound_play(SND_TOGGLE);
+                last_input = now;
+                books_set_cpu_fast(1);
+                dirty = 2;
+            }
+            if (sq_down)
+                pressed &= ~PSP_CTRL_SQUARE;
+        } else {
+            sq_armed = 0;
+        }
+        sq_prev = sq_down;
 
         if (pressed) {
             books_set_cpu_fast(1);
             last_input = now;
             dirty = 2;
 
-            if (menu_open) {
+            if (s_lookup) {
+                if (pressed & PSP_CTRL_HOME) {
+                    lookup_exit();
+                    sound_play(SND_BACK);
+                    break;
+                } else if (pressed & PSP_CTRL_CIRCLE) {
+                    lookup_exit();
+                    sound_play(SND_BACK);
+                } else if (pressed & PSP_CTRL_SQUARE) {
+                    lookup_exit();
+                    sound_play(SND_BACK);
+                } else if (pressed & PSP_CTRL_TRIANGLE) {
+                    lookup_exit();
+                    const int vis = chap_vis();
+                    int ci = current_chapter_idx(s_cur_off);
+                    chap_sel = ci >= 0 ? ci : 0;
+                    chap_scroll = chap_sel > vis / 2 - 1 ? chap_sel - (vis / 2 - 1) : 0;
+                    if (s_nchapters > vis && chap_scroll > s_nchapters - vis)
+                        chap_scroll = s_nchapters - vis;
+                    if (chap_scroll < 0) chap_scroll = 0;
+                    if (bmk_sel >= s_nbmks) bmk_sel = s_nbmks > 0 ? s_nbmks - 1 : 0;
+                    menu_open = 1;
+                    menu_tab = 0;
+                    sound_play(SND_OPEN);
+                } else if (pressed & PSP_CTRL_LEFT) {
+                    if (lookup_move_word(-1))
+                        sound_play(SND_MOVE);
+                } else if (pressed & PSP_CTRL_RIGHT) {
+                    if (lookup_move_word(1))
+                        sound_play(SND_MOVE);
+                } else if (pressed & PSP_CTRL_UP) {
+                    if (lookup_move_line(-1))
+                        sound_play(SND_MOVE);
+                } else if (pressed & PSP_CTRL_DOWN) {
+                    if (lookup_move_line(1))
+                        sound_play(SND_MOVE);
+                } else if (pressed & (PSP_CTRL_RTRIGGER | PSP_CTRL_CROSS)) {
+                    if (lookup_turn_page(1)) {
+                        book->saved_off = s_cur_off;
+                        sound_play(SND_MOVE);
+                    }
+                } else if (pressed & PSP_CTRL_LTRIGGER) {
+                    if (lookup_turn_page(-1)) {
+                        book->saved_off = s_cur_off;
+                        sound_play(SND_MOVE);
+                    }
+                }
+            } else if (menu_open) {
                 if (pressed & (PSP_CTRL_CIRCLE | PSP_CTRL_TRIANGLE | PSP_CTRL_HOME)) {
                     menu_open = 0;
                     sound_play(SND_BACK);
@@ -2026,11 +2659,6 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
                         toast_until = now + 1200000ULL;
                         sound_play(SND_TOGGLE);
                     }
-                } else if (pressed & PSP_CTRL_SQUARE) {
-                    s_theme_idx = (s_theme_idx + 1) % THEME_COUNT;
-                    snprintf(toast, sizeof(toast), "Theme: %s", s_themes[s_theme_idx].name);
-                    toast_until = now + 1200000ULL;
-                    sound_play(SND_TOGGLE);
                 } else if (pressed & PSP_CTRL_START) {
                     s_rot = (s_rot + 1) % 3;
                     s_nhist = 0;
@@ -2066,7 +2694,10 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
         }
 
         if (dirty > 0) {
+            u64 draw_t0 = sceKernelGetSystemTimeWide();
             draw_reader_frame(book, menu_open, menu_tab, chap_sel, chap_scroll, bmk_sel, opt_sel, toast);
+            if (!menu_open && !s_lookup && s_turn_anim <= 0.001f)
+                s_last_page_us = sceKernelGetSystemTimeWide() - draw_t0;
             dirty--;
         } else {
             if (!osd_now && !rep_btn)
@@ -2093,6 +2724,7 @@ static void read_book_loop(BookEntry *book, BookEntry *all_books, int nbooks, vo
     if (dark == 1)
         sys_display(1);
     books_set_cpu_fast(1);
+    lookup_exit();
     font_set_serif(0);
     book->saved_off = s_cur_off;
     save_prefs_and_positions(all_books, nbooks);
@@ -2117,6 +2749,7 @@ void books_run(volatile int *running)
     int nbooks = scan_books(s_books, MAX_BOOKS);
     s_cached_count = nbooks;
     load_prefs_and_positions(s_books, nbooks);
+    s_font_id = font_reader_resolve(s_font_id);
     load_book_covers(s_books, nbooks);
 
     /* Always show the library screen first (covers), even with only one book.
@@ -2210,5 +2843,7 @@ void books_run(volatile int *running)
     font_set_serif(0);
     sys_home_release();
     free_book_covers();
+    lookup_exit();
+    dict_unload();
     save_prefs_and_positions(s_books, nbooks);
 }

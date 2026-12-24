@@ -27,6 +27,8 @@ void loader_stop(void);
 
 /* Byter vilken flik som laddas i ordning. */
 void loader_set_view(const LoaderView *view);
+/* Väck laddartråden att läsa om vyn/fokus (t.ex. efter att en vy byggts om på samma plats). */
+void loader_refresh(void);
 /* Position i fliken som är i fokus; frigör ikoner långt bort. Anropas varje bildruta. */
 void loader_focus(int view_pos);
 /* Ikonplatsen för ett index i spellistan. */

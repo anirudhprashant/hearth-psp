@@ -33,6 +33,7 @@ unsigned char g_sound_on = 1;
 static Sample s_samples[SND_COUNT];
 static Voice s_voices[VOICES];
 static SceUID s_thread = -1;
+static SceUID s_wake = -1; /* väcks av sound_play/prepare_boot/term i stället för 4 ms-pollning */
 static int s_channel = -1;
 static volatile int s_quit;
 static volatile int s_built;
@@ -414,6 +415,20 @@ static void build_sounds(void)
 
 /* --- mixer --- */
 
+static void audio_wake(void)
+{
+    if (s_wake >= 0)
+        sceKernelSignalSema(s_wake, 1);
+}
+
+static void audio_wait(void)
+{
+    if (s_wake >= 0)
+        sceKernelWaitSema(s_wake, 1, NULL);
+    else
+        sceKernelDelayThread(4000);
+}
+
 static int audio_thread(SceSize args, void *argp)
 {
     /* ljuden räknas fram här, i bakgrunden, så att starten inte blir långsammare */
@@ -447,7 +462,7 @@ static int audio_thread(SceSize args, void *argp)
                 s_cache_pending = 0;
                 save_cached_sounds();
             }
-            sceKernelDelayThread(4000);
+            audio_wait();
             continue;
         }
         short *out = s_out[buf];
@@ -500,14 +515,23 @@ void sound_init(void)
         return;
     s_quit = 0;
     memset(s_voices, 0, sizeof(s_voices));
+    s_wake = sceKernelCreateSema("psp5_audio_wake", 0, 0, 1, NULL);
     s_thread = sceKernelCreateThread("psp5_audio", audio_thread, 0x12, 0x4000, PSP_THREAD_ATTR_USER, NULL);
     if (s_thread < 0) {
+        if (s_wake >= 0) {
+            sceKernelDeleteSema(s_wake);
+            s_wake = -1;
+        }
         release_channel();
         return;
     }
     if (sceKernelStartThread(s_thread, 0, NULL) < 0) {
         sceKernelDeleteThread(s_thread);
         s_thread = -1;
+        if (s_wake >= 0) {
+            sceKernelDeleteSema(s_wake);
+            s_wake = -1;
+        }
         release_channel();
     }
 }
@@ -516,9 +540,14 @@ void sound_term(void)
 {
     if (s_thread >= 0) {
         s_quit = 1;
+        audio_wake();
         sceKernelWaitThreadEnd(s_thread, NULL);
         sceKernelDeleteThread(s_thread);
         s_thread = -1;
+    }
+    if (s_wake >= 0) {
+        sceKernelDeleteSema(s_wake);
+        s_wake = -1;
     }
     release_channel();
     for (int i = 0; i < SND_COUNT; i++) {
@@ -551,6 +580,7 @@ void sound_play(SoundId id)
     pick->data = s_samples[id].data;
     pick->len = s_samples[id].len;
     pick->active = 1;
+    audio_wake();
 }
 
 int sound_ready(void)
@@ -560,8 +590,10 @@ int sound_ready(void)
 
 void sound_prepare_boot(void)
 {
-    if (g_sound_on && s_thread >= 0 && !s_samples[SND_BOOT].data)
+    if (g_sound_on && s_thread >= 0 && !s_samples[SND_BOOT].data) {
         s_boot_req = 1;
+        audio_wake();
+    }
 }
 
 

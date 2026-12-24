@@ -72,9 +72,17 @@ void tex_flush(Texture *t); /* skriv tillbaka dcache efter CPU-ändringar */
 /* Text (intraFont, systemtypsnitt läses från flash0). `need_jpn` laddar japanskt alternativtypsnitt. */
 void font_init(int need_jpn);
 void font_term(void);
-/* Växla mellan sans (ltn0/ltn4) och inbyggd serif (ltn1/ltn5) för bokläsaren. */
+/* Växla mellan sans (ltn0/ltn4) och valt läsartypsnitt (font_set_reader).
+ * font_set_serif(0/1) byter bara aktiv font utan att ladda/lossa. */
+void font_set_reader(int id);
 void font_set_serif(int on);
 int font_has_serif(void);
+/* Läsartypsnitt som finns på minneskortet: lista för Display-menyn. */
+int font_reader_count(void);
+int font_reader_id(int slot);
+int font_reader_slot(int id);
+int font_reader_resolve(int id);
+const char *font_reader_name(int id);
 /* Laddar det japanska typsnittet (kanji, kana, kyrilliska) om det inte redan är laddat. */
 void font_ensure_cjk(void);
 float text_width(float size, int bold, const char *s);

@@ -78,4 +78,10 @@ int sys_usbnet_state(void);
 /* Väck usbnet på USB-bussen och sök efter PC-gatewayen (0 = svarade). */
 int sys_usbnet_probe(u32 timeout_ms);
 
+/* Optional PSP Street OC extension (ms0:/seplugins/oc_street.prx + oc_street.cfg). */
+int sys_street_oc_present(void);
+/* 0 = Off, 1 = 515 MHz (N=83), 2 = 534 MHz (N=86). */
+int sys_street_oc_get(void);
+void sys_street_oc_set(int mode);
+
 #endif

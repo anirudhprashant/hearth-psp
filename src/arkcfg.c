@@ -20,7 +20,7 @@ int g_arkcfg_ark4;
 static char s_extra[MAX_EXTRA][LINE_LEN];
 static int s_extra_count;
 
-static const char *CLOCK_KEYS[CLOCK_COUNT] = { "", "133", "222", "333", "383", "403", "423", "443" };
+static const char *CLOCK_KEYS[CLOCK_COUNT] = { "", "133", "222", "333", "383", "403", "423", "443", "483" };
 
 static void set_defaults(void)
 {

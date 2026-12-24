@@ -9,8 +9,10 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <pspiofilemgr.h>
 #include "gfx.h"
 #include "osd.h"
+#include "system.h"
 #include "testrun.h"
 
 #define BUF_W 512
@@ -29,11 +31,30 @@ static Texture *s_soft; /* mjuk radiell gradient (skugga/glöd) */
 static Texture *s_ring; /* tunn cirkelring (markeringsram) */
 static intraFont *s_font, *s_bold, *s_jpn;
 static intraFont *s_serif, *s_serif_bold;
-static int s_serif_tried, s_use_serif;
+static int s_serif_loaded_id, s_use_serif;
+
+/* Reader typefaces. 0 = stock Sans (ltn0/ltn4); 1..3 live in <data>/font/
+ * (hinted FreeType-18 PGFs, regular + bold, Latin subset so they fit the
+ * 512x512 pre-cache exactly like the stock fonts); 4 = stock Sony serif
+ * (offered only when no card serif is installed, and used as load fallback). */
+typedef struct { const char *name, *reg, *bold; } ReaderFontDef;
+static const ReaderFontDef s_rfonts[] = {
+    { "Sans",                  NULL,                      NULL },
+    { "Literata",              "hearth-literata.pgf",     "hearth-literata-bold.pgf" },
+    { "Atkinson Hyperlegible", "hearth-atkinson.pgf",     "hearth-atkinson-bold.pgf" },
+    { "Libre Baskerville",     "hearth-baskerville.pgf",  "hearth-baskerville-bold.pgf" },
+    { "Serif",                 "ltn1.pgf",                "ltn5.pgf" },
+};
+#define RFONT_N (int)(sizeof(s_rfonts) / sizeof(s_rfonts[0]))
+#define RFONT_STOCK_SERIF 4
+static int s_rfont_ids[RFONT_N];
+static int s_rfont_count;
 static void *s_draw; /* bufferten som ritas just nu (relativ VRAM) */
 /* Senast bundna textur: många former i rad (rundade rutor, prickar) använder samma, och då
  * behöver GU inte ställas om och texturcachen tömmas igen. intraFont binder sina egna. */
 static const Texture *s_bound;
+/* Aktuell intraFont-textur (INTRAFONT_ACTIVE): slipp CLUT/texturladdning per ord */
+static intraFont *s_active_font;
 
 /* --- texturer --- */
 
@@ -121,6 +142,7 @@ static Texture *make_shape(int kind)
 void gfx_init(void)
 {
     s_bound = NULL;
+    s_active_font = NULL;
     sceGuInit();
     sceGuStart(GU_DIRECT, s_list);
     s_draw = (void *)0;
@@ -158,6 +180,7 @@ void gfx_term(void)
     tex_free(s_ring);
     s_disc = s_soft = s_ring = NULL;
     s_bound = NULL;
+    s_active_font = NULL;
     sceGuDisplay(GU_FALSE);
     sceGuTerm();
 }
@@ -166,6 +189,7 @@ void gfx_begin(u32 clear_color)
 {
     sceGuStart(GU_DIRECT, s_list);
     s_bound = NULL;
+    s_active_font = NULL;
     sceGuClearColor(clear_color);
     sceGuClear(GU_COLOR_BUFFER_BIT);
 }
@@ -189,6 +213,7 @@ void gfx_end_with(void (*after_draw)(void))
 
 static void bind(const Texture *t)
 {
+    s_active_font = NULL;
     sceGuEnable(GU_TEXTURE_2D);
     if (t == s_bound)
         return;
@@ -216,6 +241,7 @@ void gfx_gradient_v(float x, float y, float w, float h, u32 top, u32 bottom)
     v[1] = (CVert){ top, x + w, y, 0 };
     v[2] = (CVert){ bottom, x, y + h, 0 };
     v[3] = (CVert){ bottom, x + w, y + h, 0 };
+    s_active_font = NULL;
     sceGuDisable(GU_TEXTURE_2D);
     sceGuDrawArray(GU_TRIANGLE_STRIP, CVERT_FMT, 4, 0, v);
 }
@@ -227,6 +253,7 @@ void gfx_gradient_h(float x, float y, float w, float h, u32 left, u32 right)
     v[1] = (CVert){ right, x + w, y, 0 };
     v[2] = (CVert){ left, x, y + h, 0 };
     v[3] = (CVert){ right, x + w, y + h, 0 };
+    s_active_font = NULL;
     sceGuDisable(GU_TEXTURE_2D);
     sceGuDrawArray(GU_TRIANGLE_STRIP, CVERT_FMT, 4, 0, v);
 }
@@ -236,6 +263,7 @@ void gfx_line(float x0, float y0, float x1, float y1, u32 color)
     CVert *v = sceGuGetMemory(2 * sizeof(CVert));
     v[0] = (CVert){ color, x0, y0, 0 };
     v[1] = (CVert){ color, x1, y1, 0 };
+    s_active_font = NULL;
     sceGuDisable(GU_TEXTURE_2D);
     sceGuDrawArray(GU_LINES, CVERT_FMT, 2, 0, v);
 }
@@ -360,6 +388,7 @@ void gfx_fan(float cx, float cy, const float *xy, int n, u32 color)
     v[0] = (CVert){ color, cx, cy, 0 };
     for (int i = 0; i <= n; i++)
         v[i + 1] = (CVert){ color, xy[(i % n) * 2], xy[(i % n) * 2 + 1], 0 };
+    s_active_font = NULL;
     sceGuDisable(GU_TEXTURE_2D);
     sceGuDrawArray(GU_TRIANGLE_FAN, CVERT_FMT, n + 2, 0, v);
 }
@@ -407,6 +436,63 @@ static intraFont *load_font(const char *name, int flags)
     return f;
 }
 
+static int font_file_exists(const char *name)
+{
+    if (!name)
+        return 0;
+    char path[64];
+    snprintf(path, sizeof(path), "%s/font/%s", g_data_dir, name);
+    SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+    if (fd < 0)
+        return 0;
+    sceIoClose(fd);
+    return 1;
+}
+
+static void scan_reader_fonts(void)
+{
+    s_rfont_count = 0;
+    s_rfont_ids[s_rfont_count++] = 0;
+    for (int i = 1; i < RFONT_STOCK_SERIF; i++) {
+        if (font_file_exists(s_rfonts[i].reg) && font_file_exists(s_rfonts[i].bold))
+            s_rfont_ids[s_rfont_count++] = i;
+    }
+    if (s_rfont_count == 1) /* no card serifs: keep the old stock Serif option */
+        s_rfont_ids[s_rfont_count++] = RFONT_STOCK_SERIF;
+}
+
+int font_reader_count(void)
+{
+    return s_rfont_count;
+}
+
+int font_reader_id(int slot)
+{
+    if (slot < 0 || slot >= s_rfont_count)
+        return 0;
+    return s_rfont_ids[slot];
+}
+
+int font_reader_slot(int id)
+{
+    for (int i = 0; i < s_rfont_count; i++)
+        if (s_rfont_ids[i] == id)
+            return i;
+    return -1;
+}
+
+int font_reader_resolve(int id)
+{
+    return font_reader_slot(id) >= 0 ? id : 0;
+}
+
+const char *font_reader_name(int id)
+{
+    if (id < 0 || id >= RFONT_N)
+        return "";
+    return s_rfonts[id].name;
+}
+
 void font_init(int need_jpn)
 {
     intraFontInit();
@@ -425,6 +511,100 @@ void font_init(int need_jpn)
         if (s_jpn)
             intraFontSetAltFont(fonts[i], s_jpn);
     }
+    scan_reader_fonts();
+    s_active_font = NULL;
+}
+
+static intraFont *load_card_font(const char *name, int flags)
+{
+    if (!name)
+        return NULL;
+    char path[64];
+    snprintf(path, sizeof(path), "%s/font/%s", g_data_dir, name);
+    return intraFontLoad(path, flags);
+}
+
+static void unload_reader_pair(void)
+{
+    if (s_serif_bold && s_serif_bold != s_serif)
+        intraFontUnload(s_serif_bold);
+    if (s_serif)
+        intraFontUnload(s_serif);
+    s_serif = s_serif_bold = NULL;
+    s_serif_loaded_id = 0;
+}
+
+/* Load and activate the reading typeface `id`; Sans (0) leaves any loaded
+ * serif pair in memory so switching back and forth needs no card I/O.
+ * Card fonts are Latin-subset so they pre-cache and swizzle in the 512x512
+ * texture exactly like the stock fonts (the lazy texture path crashed real
+ * PSP hardware on the first drawn line). */
+void font_set_reader(int id)
+{
+    if (id <= 0 || id >= RFONT_N) {
+        s_use_serif = 0;
+        return;
+    }
+    if (id != s_serif_loaded_id) {
+        const int flags = INTRAFONT_CACHE_LARGE | INTRAFONT_CACHE_ALL;
+        s_active_font = NULL;
+        unload_reader_pair();
+        const ReaderFontDef *d = &s_rfonts[id];
+        int loaded_id = id;
+        if (id == RFONT_STOCK_SERIF) {
+            s_serif = load_font(d->reg, flags);
+            s_serif_bold = load_font(d->bold, flags);
+        } else {
+            s_serif = load_card_font(d->reg, flags);
+            s_serif_bold = load_card_font(d->bold, flags);
+        }
+        if (!s_serif && id != RFONT_STOCK_SERIF) { /* corrupt/missing: stock Serif */
+            const ReaderFontDef *f = &s_rfonts[RFONT_STOCK_SERIF];
+            s_serif = load_font(f->reg, flags);
+            s_serif_bold = load_font(f->bold, flags);
+            loaded_id = RFONT_STOCK_SERIF;
+        }
+        if (s_serif) {
+            if (!s_serif_bold)
+                s_serif_bold = s_serif;
+            s_serif_loaded_id = loaded_id;
+            intraFontSetEncoding(s_serif, INTRAFONT_STRING_UTF8);
+            if (s_jpn)
+                intraFontSetAltFont(s_serif, s_jpn);
+            if (s_serif_bold != s_serif) {
+                intraFontSetEncoding(s_serif_bold, INTRAFONT_STRING_UTF8);
+                if (s_jpn)
+                    intraFontSetAltFont(s_serif_bold, s_jpn);
+            }
+        }
+    }
+    s_use_serif = (s_serif != NULL);
+}
+
+void font_set_serif(int on)
+{
+    s_use_serif = (on && s_serif != NULL);
+}
+
+int font_has_serif(void)
+{
+    return s_serif != NULL;
+}
+
+void font_term(void)
+{
+    s_active_font = NULL;
+    unload_reader_pair();
+    s_use_serif = 0;
+    s_rfont_count = 0;
+    if (s_bold && s_bold != s_font)
+        intraFontUnload(s_bold);
+    if (s_font)
+        intraFontUnload(s_font);
+    if (s_jpn)
+        intraFontUnload(s_jpn);
+    s_font = s_bold = s_jpn = NULL;
+    intraFontShutdown();
 }
 
 void font_ensure_cjk(void)
@@ -441,52 +621,6 @@ void font_ensure_cjk(void)
         intraFontSetAltFont(s_serif, s_jpn);
     if (s_serif_bold && s_serif_bold != s_serif)
         intraFontSetAltFont(s_serif_bold, s_jpn);
-}
-
-void font_set_serif(int on)
-{
-    if (on && !s_serif_tried) {
-        s_serif_tried = 1;
-        s_serif = load_font("ltn1.pgf", INTRAFONT_CACHE_LARGE | INTRAFONT_CACHE_ALL);
-        s_serif_bold = load_font("ltn5.pgf", INTRAFONT_CACHE_LARGE | INTRAFONT_CACHE_ALL);
-        if (s_serif && !s_serif_bold)
-            s_serif_bold = s_serif;
-        if (s_serif) {
-            intraFontSetEncoding(s_serif, INTRAFONT_STRING_UTF8);
-            if (s_jpn)
-                intraFontSetAltFont(s_serif, s_jpn);
-        }
-        if (s_serif_bold && s_serif_bold != s_serif) {
-            intraFontSetEncoding(s_serif_bold, INTRAFONT_STRING_UTF8);
-            if (s_jpn)
-                intraFontSetAltFont(s_serif_bold, s_jpn);
-        }
-    }
-    s_use_serif = (on && s_serif != NULL);
-}
-
-int font_has_serif(void)
-{
-    return s_serif != NULL;
-}
-
-void font_term(void)
-{
-    if (s_serif_bold && s_serif_bold != s_serif)
-        intraFontUnload(s_serif_bold);
-    if (s_serif)
-        intraFontUnload(s_serif);
-    s_serif = s_serif_bold = NULL;
-    s_serif_tried = 0;
-    s_use_serif = 0;
-    if (s_bold && s_bold != s_font)
-        intraFontUnload(s_bold);
-    if (s_font)
-        intraFontUnload(s_font);
-    if (s_jpn)
-        intraFontUnload(s_jpn);
-    s_font = s_bold = s_jpn = NULL;
-    intraFontShutdown();
 }
 
 static intraFont *pick(int bold)
@@ -535,7 +669,17 @@ void text_draw_rot(float x, float y, float size, int bold, u32 color, int align,
     intraFont *f = pick(bold);
     if (!f)
         return;
-    intraFontSetStyle(f, size, color, 0, angle, 0);
+    /* Med INTRAFONT_ACTIVE hoppar intraFont över CLUT- och texturuppsättning
+     * för varje ritad ord/sträng. Vi aktiverar själva bara när texturbytet sker.
+     * (Med ett japanskt reservtypsnitt kan dess textur aktiveras mitt i en
+     * sträng, så då används den vanliga vägen.) */
+    int use_active = (s_jpn == NULL);
+    if (use_active && s_active_font != f) {
+        intraFontActivate(f);
+        s_active_font = f;
+        s_bound = NULL;
+    }
+    intraFontSetStyle(f, size, color, 0, angle, use_active ? INTRAFONT_ACTIVE : 0);
     if (s_jpn) /* reservtypsnittet ärver inte stilen av sig självt */
         intraFontSetStyle(s_jpn, size, color, 0, angle, 0);
     if (align != ALIGN_LEFT) {
@@ -586,6 +730,7 @@ void gfx_stroke(const float *xy, const u32 *colors, int n, float width)
         v[i * 2] = (CVert){ colors[i], xy[i * 2] + nx, xy[i * 2 + 1] + ny, 0 };
         v[i * 2 + 1] = (CVert){ colors[i], xy[i * 2] - nx, xy[i * 2 + 1] - ny, 0 };
     }
+    s_active_font = NULL;
     sceGuDisable(GU_TEXTURE_2D);
     sceGuDrawArray(GU_TRIANGLE_STRIP, CVERT_FMT, n * 2, 0, v);
 }
@@ -614,6 +759,7 @@ void gfx_quad(const float *xy, const u32 *colors)
     CVert *v = sceGuGetMemory(4 * sizeof(CVert));
     for (int i = 0; i < 4; i++)
         v[i] = (CVert){ colors[i], xy[i * 2], xy[i * 2 + 1], 0 };
+    s_active_font = NULL;
     sceGuDisable(GU_TEXTURE_2D);
     sceGuDrawArray(GU_TRIANGLE_STRIP, CVERT_FMT, 4, 0, v);
 }

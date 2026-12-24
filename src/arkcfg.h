@@ -9,7 +9,7 @@
 enum { CFG_OFF, CFG_ALWAYS, CFG_GAME, CFG_UMD, CFG_HOMEBREW, CFG_POPS, CFG_VSH, CFG_LAUNCHER };
 
 /* CPU-hastigheter, index i CLOCK_NAMES */
-enum { CLOCK_AUTO, CLOCK_133, CLOCK_222, CLOCK_333, CLOCK_383, CLOCK_403, CLOCK_423, CLOCK_443, CLOCK_COUNT };
+enum { CLOCK_AUTO, CLOCK_133, CLOCK_222, CLOCK_333, CLOCK_383, CLOCK_403, CLOCK_423, CLOCK_443, CLOCK_483, CLOCK_COUNT };
 
 typedef struct {
     unsigned char usbcharge, clock_game, clock_vsh, wpa2, launcher;

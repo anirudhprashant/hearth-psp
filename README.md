@@ -2,7 +2,7 @@
 
 A modern PSP launcher forked from [`08Weber/psp5`](https://github.com/08Weber/psp5) (GPL-3.0), built to run cleanly on real hardware (PSP-1000, PSP-2000, PSP-3000, PSP Street E1000, and PSP Go) under ARK-5 or ARK-4.
 
-It adds a **dynamic time-of-day theme system**, a **standalone hardware-accelerated H.264/AAC MP4 player**, a **native TXT Books reader with 3D hardcover art**, **cross-media search**, and several hard-won real-PSP stability fixes so others don't have to hit the same traps.
+It adds a **dynamic time-of-day theme system**, a **standalone hardware-accelerated H.264/AAC MP4 player**, a **native TXT Books reader with 3D hardcover art, offline WordNet lookup and selectable reading fonts**, **cross-media search**, and several hard-won real-PSP stability fixes so others don't have to hit the same traps.
 
 ---
 
@@ -54,17 +54,21 @@ It adds a **dynamic time-of-day theme system**, a **standalone hardware-accelera
   - **Per-movie resume timestamps** saved automatically in `ms0:/PSP5/video.pos`.
 
 - **Native Books reader (`ms0:/BOOKS/*.txt`) with 3D hardcover covers**
-  - Single-read RAM loading with visible-page word wrapping and `##` chapter navigation (`Triangle`).
+  - Single-read RAM loading (6 MB cap) with visible-page word wrapping and `##` chapter navigation (`Triangle`). `###` lines render as non-indexed bold subheadings (play scenes, section breaks).
   - Place a matching `<Title>.jpg`, `.jpeg`, or `.png` next to `<Title>.txt` in `ms0:/BOOKS/` (or in `ms0:/PSP5/covers/`). Hearth decodes and resizes it to exact 2× (`112×156`) for crisp typography and renders it as a **3D physical hardcover** with beveled ivory right/bottom page blocks, leaf striations, extending back-cover board, 3-stop cylindrical spine lighting, and a 3px lift + ambient accent glow when selected.
   - Falls back to generated colored covers when no cover image is provided.
+  - **Offline dictionary lookup:** hold `Square` (~0.4 s) for word-by-word highlighting (`D-pad` moves, `L`/`R` turns pages) with WordNet 3.0 definitions read on demand from `ms0:/PSP5/dictionary.dat` (built by `tools/make_dictionary.py`; license in `tools/LICENSE-WORDNET.txt`). If the file is absent the reader reports `Dictionary missing: PSP5/dictionary.dat`.
+  - **Selectable reading fonts (`Display → Font`):** default crisp Sans (`NewRodin`), plus any serif fonts installed in `ms0:/PSP5/font/`: `hearth-literata`, `hearth-atkinson`, `hearth-baskerville` (each `<name>.pgf` + `<name>-bold.pgf`, hinted FreeType 18 px PGFs with a 360-char Latin subset so they pre-cache and swizzle in the 512×512 glyph cache exactly like the stock fonts). Fonts missing from the card are skipped in the cycle; stock Sony Serif is the fallback when none are installed. Saved as `__font=` in `books.pos` (legacy `__serif=1` migrates to Literata).
   - **Both-hand Portrait rotation (`START`):** cycles Landscape → Portrait (CW) → Portrait (CCW), remapping D-pad automatically.
-  - Night, Sepia, and Boreal reader themes, 3 font sizes (`Up`/`Down`), battery-saving idle, and saved reading progress in `ms0:/PSP5/books.pos`.
+  - Night, Sepia, Boreal, and Paper reader themes, 4 font sizes (`Up`/`Down`), battery-saving idle, and saved reading progress in `ms0:/PSP5/books.pos`.
 
 - **Cross-media Search, Mood Playlists & Live Spectrum Music Player**
   - Search across Games/Apps, Music, Movies, and Books in one place.
   - Native `.m3u` / `.m3u8` **Mood Playlists** from `ms0:/MUSIC/Playlists/` with optional `#PLAYLIST:`, `#EXTDESC:`, and `#EXTCOLOR:RRGGBB` headers, scoped playback queue (Next/Prev/Shuffle/Repeat stay inside the active playlist), and 4-view navigation (`Tracks · Playlists · Albums · Artists`).
   - Real-time **16-band DFT audio spectrum visualizer** with peak-hold caps and mirrored reflection, album-art/mood dominant-color ambient washes, frosted glass rows, and a **spinning vinyl record** in fullscreen Now Playing (`START`).
   - Folder-grouped Movies poster grid with year badges and 2-line wrapped titles.
+  - **Control Center live telemetry:** pressing `HOME` shows a right-aligned status pill with live CPU/bus MHz, free RAM (or active Street OC target when paired with `oc_street.prx`), battery %, time left/AC state, temperature, and voltage.
+  - **Optional PSP Street OC integration:** when `ms0:/seplugins/oc_street.prx` is present, Settings → Performance exposes a **Street OC** selector (`Off` / `515 MHz` / `534 MHz`) backed by `ms0:/seplugins/oc_street.cfg`.
   - **Campfire** idle mode when charging/on power.
 
 - **Real-hardware stability fixes**
@@ -97,6 +101,16 @@ python3 tools/encode_psp_video.py /path/to/videos -o /path/to/out --nvenc
 ```
 
 It outputs `480×272` H.264 Main L3.0 (`bf=0`, `refs=1`, `-g 48`), `48 kHz` stereo AAC 128 kbps, `-movflags +faststart`, and matching `160×120` `.THM` thumbnails, then verifies each file with `ffprobe`.
+
+---
+
+## Converting Project Gutenberg EPUBs for the Books Reader
+
+```bash
+python3 tools/epub_to_hearth.py -o /path/to/out ~/Books/*.epub
+```
+
+Each `.epub` becomes `<Title>.txt` + `<Title>.jpg` in the output directory (copy both to `ms0:/BOOKS/`). The converter strips Project Gutenberg boilerplate (title/TOC pages, license/footer blocks, tables, transcriber notes), emits `##` for work titles/parts/chapters/acts and `###` for play scenes or section subheadings, keeps verse and drama line breaks, normalizes dashes/quotes/ellipses, and resizes the embedded cover to 360 px tall. The reader loads books up to 6 MB.
 
 ---
 

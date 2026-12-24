@@ -716,3 +716,55 @@ int sys_set_brightness(int level)
     kcall(s_imp_set, PSP_IMPOSE_BACKLIGHT_BRIGHTNESS, level - 1);
     return sys_brightness(); /* den nivå som faktiskt gäller, om systemet nekade eller begränsade */
 }
+
+/* Optional PSP Street OC plugin integration (ms0:/seplugins/oc_street.prx) */
+#define STREET_OC_PRX "ms0:/seplugins/oc_street.prx"
+#define STREET_OC_CFG "ms0:/seplugins/oc_street.cfg"
+
+int sys_street_oc_present(void)
+{
+    return exists(STREET_OC_PRX);
+}
+
+int sys_street_oc_get(void)
+{
+    if (!exists(STREET_OC_PRX))
+        return 0;
+    SceUID fd = sceIoOpen(STREET_OC_CFG, PSP_O_RDONLY, 0);
+    if (fd < 0)
+        return 2; /* plugin present without cfg defaults to 534 MHz (N=86) */
+    char buf[192];
+    int n = sceIoRead(fd, buf, sizeof(buf) - 1);
+    sceIoClose(fd);
+    if (n <= 0)
+        return 2;
+    buf[n] = '\0';
+
+    int enabled = 1;
+    int target_n = 86;
+    const char *p;
+    if ((p = strstr(buf, "enabled=")))
+        enabled = atoi(p + 8) ? 1 : 0;
+    if ((p = strstr(buf, "target_n=")))
+        target_n = atoi(p + 9);
+    if (!enabled || target_n <= 80)
+        return 0;
+    return target_n <= 83 ? 1 : 2;
+}
+
+void sys_street_oc_set(int mode)
+{
+    if (!exists(STREET_OC_PRX))
+        return;
+    int enabled = mode > 0 ? 1 : 0;
+    int target_n = mode == 1 ? 83 : 86;
+    char buf[64];
+    int len = snprintf(buf, sizeof(buf), "enabled=%d\ntarget_n=%d\n", enabled, target_n);
+    if (len <= 0)
+        return;
+    SceUID fd = sceIoOpen(STREET_OC_CFG, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0666);
+    if (fd >= 0) {
+        sceIoWrite(fd, buf, (unsigned)len);
+        sceIoClose(fd);
+    }
+}

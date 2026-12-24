@@ -14,6 +14,7 @@
 #include <string.h>
 #include <strings.h>
 #include "ui.h"
+#include "arkcfg.h"
 #include "art.h"
 #include "config.h"
 #include "preview.h"
@@ -661,8 +662,10 @@ static void switch_tab(Ui *ui, int tab)
     ui->pic_viewing = 0;
     ui->vid_viewing = 0;
     ui->search_launch_idx = -1;
-    if (tab < TAB_MUSIC) /* musik- och bildflikarna har inga spelkort – låt ikonerna ligga kvar */
+    if (tab < TAB_MUSIC) { /* musik- och bildflikarna har inga spelkort – låt ikonerna ligga kvar */
         loader_set_view(view(ui));
+        loader_refresh();
+    }
 }
 
 void ui_set_tab(Ui *ui, int tab)
@@ -931,8 +934,10 @@ void ui_relist(Ui *ui, int removed_front, int added_front)
     ui->label_for = -2;
     ui->lib_label_for = -2;
     ui->menu_open = 0; /* kortet menyn gällde kan ha flyttats */
-    if (ui->tab < TAB_MUSIC)
+    if (ui->tab < TAB_MUSIC) {
         loader_set_view(view(ui));
+        loader_refresh();
+    }
 }
 
 /* Menylayouten har bytts i inställningarna: bygg om Spel (och Appar) och se till att flik och
@@ -2612,6 +2617,7 @@ static void update_search(Ui *ui, const UiInput *in, float dt)
     static SearchHit hits[512];
     static int game_idx[512];
     static LoaderView hits_view; /* laddaren hämtar träffarnas ikoner, inte förra flikens */
+    static int search_refresh;   /* träffarna ändrades förra bildrutan – väck laddaren efter ombygget */
     loader_set_view(NULL);
     int n = collect_search(ui, hits, 512);
     int ng = 0;
@@ -2625,6 +2631,12 @@ static void update_search(Ui *ui, const UiInput *in, float dt)
     loader_set_view(&hits_view);
     if (ng > 0)
         loader_focus(hits[ui->search_sel].kind == SR_GAME ? hits[ui->search_sel].aux : 0);
+    if (search_refresh) {
+        search_refresh = 0;
+        loader_refresh();
+    }
+    if (in->pressed)
+        search_refresh = 1;
 
     int move = step_input(ui, in, dt, 1);
     if (ui->search_focus == 0) {
@@ -5361,6 +5373,80 @@ static void draw_cc_music(Ui *ui, float x, float y, float a, u32 bg)
     draw_play_glyph(x + w - 18, y + h / 2, 6, music_state() == MUSIC_PLAYING, with_alpha(LIGHT, a));
 }
 
+static void draw_cc_telemetry(Ui *ui, float py, float a, u32 bg)
+{
+    static float last_poll = -10.0f;
+    static int ark_loaded;
+    static int street_present, street_mode;
+    static char line1[64], line2[80];
+
+    int opening = ui->cc_open && ui->cc_anim < 0.15f;
+    if (opening || ui->time - last_poll >= 0.5f || ui->time < last_poll) {
+        last_poll = ui->time;
+        if (!ark_loaded && sys_has_ark()) {
+            char path[200];
+            snprintf(path, sizeof(path), "%sSETTINGS.TXT", sys_ark_dir());
+            arkcfg_load(path);
+            ark_loaded = 1;
+        }
+        if (opening || !street_present) {
+            street_present = sys_street_oc_present();
+            street_mode = street_present ? sys_street_oc_get() : 0;
+        }
+
+        int cpu = scePowerGetCpuClockFrequency();
+        int bus = scePowerGetBusClockFrequency();
+        int free_mb = (int)(sceKernelTotalFreeMemSize() / (1024 * 1024));
+        if (street_present && street_mode > 0 && g_cfw.clock_game == CLOCK_483)
+            snprintf(line1, sizeof(line1), "%d/%d MHz · OC %d", cpu, bus, street_mode == 1 ? 515 : 534);
+        else
+            snprintf(line1, sizeof(line1), "%d/%d MHz · %d MB", cpu, bus, free_mb);
+
+        char tmp[24];
+        line2[0] = '\0';
+        int has_bat = scePowerIsBatteryExist() > 0;
+        int charging = has_bat && scePowerIsBatteryCharging() > 0;
+        if (!has_bat) {
+            snprintf(line2, sizeof(line2), "AC");
+        } else {
+            int pct = scePowerGetBatteryLifePercent();
+            if (pct >= 0 && pct <= 100) {
+                snprintf(tmp, sizeof(tmp), "%d%%", pct);
+                strncat(line2, tmp, sizeof(line2) - strlen(line2) - 1);
+            }
+            if (charging) {
+                strncat(line2, line2[0] ? " · AC" : "AC", sizeof(line2) - strlen(line2) - 1);
+            } else {
+                int mins = scePowerGetBatteryLifeTime();
+                if (mins > 0 && mins < 24 * 60) {
+                    snprintf(tmp, sizeof(tmp), "%s%dh%02dm", line2[0] ? " · " : "", mins / 60, mins % 60);
+                    strncat(line2, tmp, sizeof(line2) - strlen(line2) - 1);
+                }
+            }
+            int temp = scePowerGetBatteryTemp();
+            if (temp > 0 && temp < 100) {
+                snprintf(tmp, sizeof(tmp), "%s%dC", line2[0] ? " · " : "", temp);
+                strncat(line2, tmp, sizeof(line2) - strlen(line2) - 1);
+            }
+            int mv = scePowerGetBatteryVolt();
+            if (mv >= 2500 && mv <= 5000) {
+                snprintf(tmp, sizeof(tmp), "%s%d.%02dV", line2[0] ? " · " : "", mv / 1000, (mv % 1000) / 10);
+                strncat(line2, tmp, sizeof(line2) - strlen(line2) - 1);
+            }
+            if (!line2[0])
+                snprintf(line2, sizeof(line2), "AC");
+        }
+    }
+
+    const float w = 204, h = 46;
+    float x = SCREEN_W - MARGIN - w;
+    float y = py - 56;
+    gfx_glow(x, y + 2, w, h, 8, RGBA(0, 0, 0, (int)(120 * a)));
+    gfx_round_rect(x, y, w, h, 12, with_alpha(bg, 0.96f * a));
+    text_draw(x + w - 12, y + 20, 0.54f, 0, with_alpha(TEXT_MAIN, a), ALIGN_RIGHT, line1);
+    text_draw(x + w - 12, y + 35, 0.45f, 0, with_alpha(TEXT_DIM, a), ALIGN_RIGHT, line2);
+}
+
 /* Control Center: en panel som glider upp nerifrån med en rad ikoner, som PS5:s. Den vita
  * markeringen glider mellan ikonerna och namnet på valt alternativ står ovanför. */
 static void draw_cc(Ui *ui)
@@ -5378,6 +5464,7 @@ static void draw_cc(Ui *ui)
     const float ph = 84, step = 2 * floorf((SCREEN_W - 2 * MARGIN - 40) / (2 * (CC_COUNT - 1)));
     float py = SCREEN_H - ph * e;
     draw_cc_music(ui, MARGIN, py - 56, e, top);
+    draw_cc_telemetry(ui, py, e, top);
     gfx_glow(0, py, SCREEN_W, ph + 20, 12, RGBA(0, 0, 0, (int)(150 * e)));
     gfx_round_rect(0, py, SCREEN_W, ph + 20, 16, with_alpha(top, 0.97f * e));
     gfx_gradient_v(0, py + 16, SCREEN_W, ph - 16, with_alpha(top, 0.97f * e), with_alpha(bottom, 0.97f * e));

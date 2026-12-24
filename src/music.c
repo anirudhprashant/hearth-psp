@@ -172,6 +172,7 @@ static char s_want_path[256]; /* MP3-fil att spela direkt när skanningen är kl
 /* --- tråd och avkodare --- */
 
 static SceUID s_thread = -1;
+static SceUID s_wake = -1; /* väcks av push()/music_term() i stället för 10 ms-pollning */
 static volatile int s_quit;
 static int s_ready;                      /* moduler + resurs laddade */
 static int s_loaded_avcodec, s_loaded_mp3;
@@ -1492,6 +1493,12 @@ static void handle_command(int cmd, int arg)
     }
 }
 
+static void player_wake(void)
+{
+    if (s_wake >= 0)
+        sceKernelSignalSema(s_wake, 1);
+}
+
 static int player_thread(SceSize args, void *argp)
 {
     /* skanningen först, med lägre prioritet än gränssnittet, så att inget hackar */
@@ -1517,7 +1524,10 @@ static int player_thread(SceSize args, void *argp)
             failures = 0;
         }
         if (s_state != MUSIC_PLAYING || (s_handle < 0 && !s_is_m4a)) {
-            sceKernelDelayThread(10000);
+            if (s_wake >= 0)
+                sceKernelWaitSema(s_wake, 1, NULL);
+            else
+                sceKernelDelayThread(10000);
             continue;
         }
         int r = play_frame();
@@ -1550,6 +1560,7 @@ static void push(int cmd, int arg)
     s_q_cmd[h] = cmd;
     s_q_arg[h] = arg;
     s_q_head = n;
+    player_wake();
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1596,22 +1607,33 @@ void music_init(void)
     s_current = -1;
     s_elapsed = s_duration = 0;
     s_scanning = 1;
+    s_wake = sceKernelCreateSema("psp5_music_wake", 0, 0, 1, NULL);
     s_thread = sceKernelCreateThread("psp5_music", player_thread, 0x14, 0x4000, PSP_THREAD_ATTR_USER, NULL);
     if (s_thread >= 0 && sceKernelStartThread(s_thread, 0, NULL) < 0) {
         sceKernelDeleteThread(s_thread);
         s_thread = -1;
     }
-    if (s_thread < 0)
+    if (s_thread < 0) {
+        if (s_wake >= 0) {
+            sceKernelDeleteSema(s_wake);
+            s_wake = -1;
+        }
         s_scanning = 0;
+    }
 }
 
 void music_term(void)
 {
     if (s_thread >= 0) {
         s_quit = 1;
+        player_wake();
         sceKernelWaitThreadEnd(s_thread, NULL);
         sceKernelDeleteThread(s_thread);
         s_thread = -1;
+    }
+    if (s_wake >= 0) {
+        sceKernelDeleteSema(s_wake);
+        s_wake = -1;
     }
     close_track();
     src_release();

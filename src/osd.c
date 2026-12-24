@@ -113,29 +113,36 @@ void osd_capture(const u32 *vram, int stride)
 
 void osd_update(float dt)
 {
-    int vol = get_param(PSP_IMPOSE_MAIN_VOLUME), mute = get_param(PSP_IMPOSE_MUTE);
-    if (testrun_volume() >= 0) { /* testskriptet låtsas trycka på volymknapparna */
-        vol = testrun_volume() & 0xFF;
-        mute = testrun_volume() >> 8;
-    }
-    if (vol >= 0 && vol <= MAX_VOLUME) {
-        /* första avläsningen visas inte – bara ändringar */
-        if (s_volume >= 0 && (vol != s_volume || (mute >= 0 && mute != s_muted))) {
-            s_shown = SHOW_TIME;
-            s_bright_shown = 0;
+    /* Volym, tystnad och ljusstyrka läses ur kärnan med kuKernelCall. Att fråga varje bildruta
+     * (3 anrop × 60 Hz) är onödigt – 20 Hz räcker och märks inte på indikatorn. */
+    static float s_poll;
+    s_poll += dt;
+    if (s_poll >= 0.05f) {
+        s_poll = 0;
+        int vol = get_param(PSP_IMPOSE_MAIN_VOLUME), mute = get_param(PSP_IMPOSE_MUTE);
+        if (testrun_volume() >= 0) { /* testskriptet låtsas trycka på volymknapparna */
+            vol = testrun_volume() & 0xFF;
+            mute = testrun_volume() >> 8;
         }
-        s_volume = vol;
-        s_muted = mute > 0;
-    }
-    int br = get_param(PSP_IMPOSE_BACKLIGHT_BRIGHTNESS);
-    if (br >= 0 && br <= 3) {
-        if (s_bright < 0) {
-            s_bright = br;
-            s_bright_level = (br + 1) / 4.0f;
-        } else if (br != s_bright) {
-            s_bright = br;
-            s_bright_shown = SHOW_TIME;
-            s_shown = 0;
+        if (vol >= 0 && vol <= MAX_VOLUME) {
+            /* första avläsningen visas inte – bara ändringar */
+            if (s_volume >= 0 && (vol != s_volume || (mute >= 0 && mute != s_muted))) {
+                s_shown = SHOW_TIME;
+                s_bright_shown = 0;
+            }
+            s_volume = vol;
+            s_muted = mute > 0;
+        }
+        int br = get_param(PSP_IMPOSE_BACKLIGHT_BRIGHTNESS);
+        if (br >= 0 && br <= 3) {
+            if (s_bright < 0) {
+                s_bright = br;
+                s_bright_level = (br + 1) / 4.0f;
+            } else if (br != s_bright) {
+                s_bright = br;
+                s_bright_shown = SHOW_TIME;
+                s_shown = 0;
+            }
         }
     }
     if (s_shown > 0)

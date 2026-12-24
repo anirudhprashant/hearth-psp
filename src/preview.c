@@ -60,7 +60,7 @@ void preview_trace(const char *fmt, ...)
     }
 }
 
-static SceUID s_thread = -1, s_lock = -1;
+static SceUID s_thread = -1, s_lock = -1, s_wake = -1;
 static volatile int s_quit, s_paused;
 static volatile int s_gen;          /* ökar när önskat spel byts */
 static int s_want = -1;             /* senast begärda index (huvudtråden) */
@@ -365,6 +365,12 @@ static void start_players(const Entry *e, int index)
     }
 }
 
+static void preview_wake(void)
+{
+    if (s_wake >= 0)
+        sceKernelSignalSema(s_wake, 1);
+}
+
 static int control_thread(SceSize args, void *argp)
 {
     /* AVCODEC först; MPEGBASE behövs bara för videon */
@@ -398,8 +404,11 @@ static int control_thread(SceSize args, void *argp)
                 start_players(&e, index);
                 preview_trace("startat: video %d, ljud %d", s_video >= 0, s_audio >= 0);
             }
+        } else if (s_wake >= 0) {
+            sceKernelWaitSema(s_wake, 1, NULL);
+        } else {
+            sceKernelDelayThread(20 * 1000);
         }
-        sceKernelDelayThread(20 * 1000);
     }
     stop_players();
     return 0;
@@ -419,6 +428,7 @@ void preview_want(const Entry *e, int list_index)
         if (list_index < 0)
             return;
         s_quit = 0;
+        s_wake = sceKernelCreateSema("psp5_preview_wake", 0, 0, 1, NULL);
         s_lock = sceKernelCreateSema("psp5_preview", 0, 1, 1, NULL);
         s_thread = s_lock >= 0 ? sceKernelCreateThread("psp5_preview", control_thread, 0x30, STACK,
                                                         PSP_THREAD_ATTR_USER, NULL) : -1;
@@ -430,6 +440,9 @@ void preview_want(const Entry *e, int list_index)
             if (s_lock >= 0)
                 sceKernelDeleteSema(s_lock);
             s_lock = -1;
+            if (s_wake >= 0)
+                sceKernelDeleteSema(s_wake);
+            s_wake = -1;
             return;
         }
     }
@@ -440,6 +453,7 @@ void preview_want(const Entry *e, int list_index)
     s_req_index = list_index;
     s_gen++;
     sceKernelSignalSema(s_lock, 1);
+    preview_wake();
 }
 
 void preview_pause(int paused)
@@ -461,10 +475,15 @@ void preview_stop(void)
 {
     if (s_thread >= 0) {
         s_quit = 1;
+        preview_wake();
         sceKernelWaitThreadEnd(s_thread, NULL);
         sceKernelDeleteThread(s_thread);
         s_thread = -1;
         unload_modules();
+    }
+    if (s_wake >= 0) {
+        sceKernelDeleteSema(s_wake);
+        s_wake = -1;
     }
     if (s_lock >= 0) {
         sceKernelDeleteSema(s_lock);
